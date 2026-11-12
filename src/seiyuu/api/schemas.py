@@ -757,6 +757,20 @@ class AuditionRequest(BaseModel):
     confirm_paid: bool = False  # paid engines (cost_estimate > 0) require literal true
 
 
+class SpeakRequest(BaseModel):
+    """POST /voices/{id}/speak: text for another local app to hear in this voice. The same
+    length cap as an audition: callers split longer text at sentence ends."""
+
+    text: str = Field(min_length=1, max_length=500)
+    confirm_paid: bool = False  # paid engines (cost_estimate > 0) require literal true
+
+
+class FreeGpuOut(BaseModel):
+    """POST /system/free-gpu: which model was unloaded, or null when none was resident."""
+
+    freed: str | None
+
+
 class AuditionOut(BaseModel):
     voice_id: str
     duration_seconds: float

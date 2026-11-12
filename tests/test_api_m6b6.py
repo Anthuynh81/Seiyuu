@@ -359,6 +359,76 @@ def test_audition_happy_path_free(client, monkeypatch) -> None:
     assert client.app.state.registry.is_resident("kokoro") is True
 
 
+def test_speak_returns_audio_and_leaves_the_audition_alone(client, monkeypatch) -> None:
+    engine = FakeEngine()
+    _patch_audition(monkeypatch, engine)
+    _make_preset(client)
+
+    resp = client.post("/api/voices/v1/speak", json={"text": "Hello from the sandbox."})
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("audio/wav")
+    assert resp.content[:4] == b"RIFF"
+    assert float(resp.headers["x-duration-seconds"]) > 0
+    assert float(resp.headers["x-cost-usd"]) == 0.0
+    assert engine.calls  # the fake actually synthesized
+    # nothing is kept: no audition sample, no file left in data/speak
+    assert client.get("/api/voices/v1/audition.wav").status_code == 404
+    assert client.get("/api/voices/v1").json()["audition_url"] is None
+    assert not any((client.app.state.settings.data_dir / "speak").iterdir())
+
+    assert client.post("/api/voices/v1/speak", json={"text": ""}).status_code == 422
+    assert client.post("/api/voices/v1/speak", json={"text": "x" * 501}).status_code == 422
+    assert client.post("/api/voices/nope/speak", json={"text": "hi"}).status_code == 404
+
+
+def test_speak_shares_the_audition_refusals(client, monkeypatch) -> None:
+    _patch_audition(monkeypatch)
+    _make_preset(client)
+    store: JobStore = client.app.state.store
+    job = store.create("bk", "render")
+    resp = client.post("/api/voices/v1/speak", json={"text": "hi"})
+    assert resp.status_code == 409
+    assert _error(resp)["code"] == "gpu_busy"
+    store.request_cancel(job.job_id)
+    assert client.post("/api/voices/v1/speak", json={"text": "hi"}).status_code == 200
+
+
+def test_paid_speak_requires_confirmation(keyed_client, monkeypatch) -> None:
+    _patch_audition(monkeypatch, PaidCloudFake(), cls_by_id={"elevenlabs": PaidCloudFake})
+    _make_preset(keyed_client, voice_id="cloudv", engine="elevenlabs", preset_id="stock1")
+    resp = keyed_client.post("/api/voices/cloudv/speak", json={"text": "hi"})
+    assert resp.status_code == 402
+    assert _error(resp)["code"] == "payment_confirmation_required"
+
+
+def test_free_gpu_unloads_only_when_idle(client, monkeypatch) -> None:
+    from seiyuu.gpu import get_gpu_manager
+
+    engine = FakeEngine()
+    _patch_audition(monkeypatch, engine)
+    _make_preset(client)
+    assert client.post("/api/system/free-gpu").json() == {"freed": None}  # nothing resident
+
+    assert client.post("/api/voices/v1/speak", json={"text": "hi"}).status_code == 200
+    assert get_gpu_manager().holds(engine)
+    store: JobStore = client.app.state.store
+    job = store.create("bk", "attribute")
+    refused = client.post("/api/system/free-gpu")
+    assert refused.status_code == 409
+    assert _error(refused)["code"] == "gpu_busy"
+    assert _error(refused)["detail"]["job_id"] == job.job_id
+    assert get_gpu_manager().holds(engine)  # refused means untouched
+
+    store.request_cancel(job.job_id)
+    assert client.post("/api/system/free-gpu").json() == {"freed": "engine:kokoro"}
+    assert not get_gpu_manager().holds(engine)
+    assert client.get("/api/system").json()["gpu_resident"] is None
+
+    # an assemble job holds no GPU: freeing stays allowed
+    store.create("bk", "assemble")
+    assert client.post("/api/system/free-gpu").status_code == 200
+
+
 def test_audition_wav_404_before_first_audition(client) -> None:
     _make_preset(client)
     assert client.get("/api/voices/v1/audition.wav").status_code == 404
@@ -712,7 +782,10 @@ def test_route_surface_is_complete() -> None:
     assert ("/api/books/{book_id}/cast-plan/rows/{character_id}/take", "POST") in paths
     # move a cloned voice to another local cloning engine, in place
     assert ("/api/voices/{voice_id}/engine", "POST") in paths
-    assert len(paths) == 75
+    # for the Local AI Sandbox: say any text in a voice (nothing kept), and free the card
+    assert ("/api/voices/{voice_id}/speak", "POST") in paths
+    assert ("/api/system/free-gpu", "POST") in paths
+    assert len(paths) == 77
 
 
 def test_assemble_and_master_routes(client, monkeypatch) -> None:
