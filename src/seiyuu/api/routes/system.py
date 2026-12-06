@@ -9,10 +9,13 @@ from fastapi import APIRouter, Request
 
 from seiyuu import __version__
 from seiyuu.api.deps import GateDep, ReconciledDep, RegistryDep, SettingsDep, StoreDep
+from seiyuu.api.errors import ApiError
 from seiyuu.api.registry import catalog_ids
+from seiyuu.api.routes.voices import GPU_JOB_KINDS
 from seiyuu.api.schemas import (
     ApiLimits,
     AttributionDefaults,
+    FreeGpuOut,
     HealthOut,
     JobOut,
     KeyStatus,
@@ -117,6 +120,31 @@ def system_status(
         engines=catalog_ids(),
         version=__version__,
     )
+
+
+@router.post("/system/free-gpu", response_model=FreeGpuOut)
+def free_gpu(request: Request, store: StoreDep, gate: GateDep) -> FreeGpuOut:
+    """Unload the resident TTS model now instead of lazily, so another local program (the
+    Local AI Sandbox, before its own image or chat work) gets the card. Refused, never
+    forced, while a GPU job is queued or running or an audition is synthesizing: the
+    enqueue mutex stops a new job slipping in, and the heavy-work gate is the backstop."""
+    with request.app.state.enqueue_mutex:
+        live = store.list_jobs(states=[JobState.QUEUED, JobState.RUNNING])
+        gpu_job = next((j for j in live if j.kind in GPU_JOB_KINDS), None)
+        if gpu_job is not None:
+            raise ApiError(
+                409,
+                "gpu_busy",
+                f"a {gpu_job.kind.value} job is {gpu_job.state.value}; it needs the GPU",
+                detail=JobOut.from_job(gpu_job).model_dump(mode="json"),
+            )
+        with gate.try_hold("free-gpu") as held:
+            if not held:
+                raise ApiError(409, "gpu_busy", f"the GPU is in use ({gate.holder or 'busy'})")
+            gpu = get_gpu_manager()
+            was = gpu.resident
+            gpu.free_all()
+    return FreeGpuOut(freed=was)
 
 
 @router.get("/settings", response_model=SettingsView)

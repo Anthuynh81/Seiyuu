@@ -14,8 +14,8 @@ import os
 import re
 import secrets
 import shutil
-from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any
@@ -37,6 +37,7 @@ from seiyuu.api.schemas import (
     CloudSlotsOut,
     JobOut,
     PresetVoiceCreate,
+    SpeakRequest,
     UnreadableVoice,
     VoiceCreate,
     VoiceDeletedOut,
@@ -699,17 +700,22 @@ def borrow_and_synthesize(
         broker.signal_done(ticket)  # release the parked render even on synthesis failure
 
 
-@router.post("/voices/{voice_id}/audition", response_model=AuditionOut)
-def audition(
+@contextmanager
+def _synthesize_voice(
     voice_id: str,
-    body: AuditionRequest,
+    text: str,
+    confirm_paid: bool,
     request: Request,
-    cfg: SettingsDep,
-    registry: RegistryDep,
-    store: StoreDep,
-    gate: GateDep,
-    broker: BrokerDep,
-) -> AuditionOut:
+    cfg,
+    registry,
+    store,
+    gate,
+    broker: BorrowBroker,
+) -> Iterator[tuple[VoiceMeta, Any, float]]:
+    """One synchronous synthesis in a library voice: the shared body of /audition and
+    /speak, so the two can't drift on consent, refusals, money or the GPU. Yields the
+    voice's meta, the engine's ``AudioFile`` and the cost charged, while the audition slot
+    (and the gate, for a GPU engine) is still held, so the caller saves its take under it."""
     _check_voice_id(voice_id)
     library = VoiceLibrary(cfg.voices_dir)
     meta = _load_or_404(library, voice_id)
@@ -751,14 +757,14 @@ def audition(
         # synthesis. A job enqueued from here on waits at most one warm-engine synthesis.
         engine = registry.get(meta.engine)
         engine_voice, settings = render_voice_args(meta)
-        normalized = normalize_text(body.text, profile=profile_for(meta.engine))
+        normalized = normalize_text(text, profile=profile_for(meta.engine))
         cost = engine.cost_estimate(normalized)
         if cost > 0 and meta.engine == "elevenlabs" and not cfg.elevenlabs_api_key:
             # config fault, not an upstream failure — the 503 every other route gives
             raise ApiError(
                 503, "not_ready", "ELEVENLABS_API_KEY not set; required for paid auditions"
             )
-        if cost > 0 and not body.confirm_paid:
+        if cost > 0 and not confirm_paid:
             raise ApiError(
                 402,
                 "payment_confirmation_required",
@@ -797,6 +803,24 @@ def audition(
             raise ApiError(409, "gpu_busy", str(exc)) from exc
         except (SynthesisError, CloudVoiceError) as exc:
             raise ApiError(502, "upstream", str(exc)) from exc
+        yield meta, audio, cost
+
+
+@router.post("/voices/{voice_id}/audition", response_model=AuditionOut)
+def audition(
+    voice_id: str,
+    body: AuditionRequest,
+    request: Request,
+    cfg: SettingsDep,
+    registry: RegistryDep,
+    store: StoreDep,
+    gate: GateDep,
+    broker: BrokerDep,
+) -> AuditionOut:
+    library = VoiceLibrary(cfg.voices_dir)
+    with _synthesize_voice(
+        voice_id, body.text, body.confirm_paid, request, cfg, registry, store, gate, broker
+    ) as (meta, audio, cost):
         out_path = _audition_path(library, voice_id)
         # .part.wav, not .wav.part: libsndfile picks the container from the LAST suffix
         tmp = out_path.with_name("audition.part.wav")
@@ -821,6 +845,42 @@ def audition(
             cost_usd=cost,
             audition_url=f"/api/voices/{voice_id}/audition.wav",
         )
+
+
+@router.post("/voices/{voice_id}/speak")
+def speak(
+    voice_id: str,
+    body: SpeakRequest,
+    request: Request,
+    cfg: SettingsDep,
+    registry: RegistryDep,
+    store: StoreDep,
+    gate: GateDep,
+    broker: BrokerDep,
+) -> Response:
+    """Say any text in a library voice and return the WAV, for another local app (the
+    Local AI Sandbox reads its chat replies aloud through this). Same consent check,
+    refusals, money gate and GPU discipline as an audition — the same code — but nothing
+    is kept: the voice's audition sample is left alone and no file stays behind."""
+    with _synthesize_voice(
+        voice_id, body.text, body.confirm_paid, request, cfg, registry, store, gate, broker
+    ) as (_meta, audio, cost):
+        out_dir = cfg.data_dir / "speak"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp = out_dir / f"{secrets.token_hex(8)}.part.wav"
+        try:
+            audio.save(tmp)
+            data = tmp.read_bytes()
+        finally:
+            tmp.unlink(missing_ok=True)
+    return Response(
+        content=data,
+        media_type="audio/wav",
+        headers={
+            "X-Duration-Seconds": f"{audio.duration_seconds:.3f}",
+            "X-Cost-Usd": f"{cost:.6f}",
+        },
+    )
 
 
 @router.get("/voices/{voice_id}/audition.wav")
