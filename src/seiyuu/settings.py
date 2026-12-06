@@ -207,7 +207,9 @@ class Settings(BaseSettings):
     # normalized_text_hash; this string is for debuggability only, NOT part of the key.
     # v2 (F3): the per-book pronunciation lexicon respell pass joined apply_profile.
     # v3: kokoro drops a leading dash/ellipsis run that only carries an orphan "?"/"!".
-    normalization_version: str = "3"
+    # v4: clock times ("12:00" -> "twelve o'clock"); breeze: list markers, opening number word
+    #     capitalized, non-event round brackets folded, long unpunctuated repeats comma'd.
+    normalization_version: str = "4"
 
     # GPU resource management (M3). One heavy model resident at a time on a single GPU.
     gpu_device: str = "cuda"

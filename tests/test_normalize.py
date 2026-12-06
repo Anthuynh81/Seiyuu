@@ -51,6 +51,16 @@ from seiyuu.normalize.numbers import roman_to_int
         ("Henry I think you are wrong.", "Henry I think you are wrong."),  # bare I left alone
         ("Part IV begins", "Part four begins"),  # capitalized heading converts
         ("the part I played", "the part I played"),  # lowercase heading word + pronoun I: leave
+        # clock times (were read "twelve:zero" by the bare number pass)
+        ("April 4th at 12:00.", "April fourth at twelve o'clock."),
+        ("It was 2:41 PM.", "It was two forty-one PM."),
+        ("At 7:00 a.m. sharp", "At seven a.m. sharp"),
+        ("(16:09) Phone line restored.", "(sixteen oh nine) Phone line restored."),
+        ("at 16:00", "at sixteen hundred"),
+        ("at 00:30", "at zero thirty"),
+        # not a clock time: one-digit minutes, a longer colon run
+        ("odds of 2:1", "odds of two:one"),
+        ("00:00:07", "zero:zero:seven"),
     ],
 )
 def test_normalize_cases(raw, expected):
