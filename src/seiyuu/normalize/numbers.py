@@ -104,6 +104,30 @@ def expand_decades(text: str) -> str:
     return _DECADE2_RE.sub(lambda m: _pluralize(cardinal(int(m.group(1)))), text)
 
 
+# Clock times: "12:00", "7:12 a.m.", "16:09". Two-digit minutes only, and never part of a longer
+# colon run ("12:00:30" is a duration, left to the plain number pass). Expanded BEFORE the bare
+# number pass, which otherwise read "12:00" as "twelve:zero" (a real ghost-book line).
+_TIME_RE = re.compile(r"(?<![\d:])([01]?\d|2[0-4]):([0-5]\d)(?![\d:])(\s*[ap]\.?m\b\.?)?", re.I)
+
+
+def _say_time(match: re.Match) -> str:
+    hour, minute, meridiem = int(match.group(1)), int(match.group(2)), match.group(3) or ""
+    said = cardinal(hour)
+    if minute == 0:
+        # "7:00 a.m." -> "seven a.m."; "12:00" -> "twelve o'clock"; "16:00" -> "sixteen hundred"
+        if not meridiem:
+            said += " o'clock" if 1 <= hour <= 12 else " hundred"
+    elif minute < 10:
+        said += f" oh {cardinal(minute)}"
+    else:
+        said += f" {cardinal(minute)}"
+    return said + meridiem
+
+
+def expand_times(text: str) -> str:
+    return _TIME_RE.sub(_say_time, text)
+
+
 def _say_number(match: re.Match) -> str:
     raw = match.group(0).replace(",", "")
     whole, _, frac = raw.partition(".")
