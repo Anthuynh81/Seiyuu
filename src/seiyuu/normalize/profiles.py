@@ -16,6 +16,7 @@ from seiyuu.normalize.numbers import (
     expand_ordinals,
     expand_percent,
     expand_roman_numerals,
+    expand_times,
 )
 
 if TYPE_CHECKING:
@@ -121,15 +122,97 @@ _PROFILES = {
     # dashes and ellipses is unmeasured; the listening test that chose it fed it Qwen-normalized
     # text, so it starts from the same fold. It applies no text cleanup of its own, and it
     # PERFORMS parenthesized sounds such as "(sigh)" or "(laugh)" rather than reading them, so
-    # those are left in the text on purpose.
+    # those are left in the text on purpose (any other parenthesized phrase is folded, below).
     # Square brackets are its TAG syntax (a speaker tag "[S0]", sound events "[laugh]"), so text
     # inside them is not read: a real render (2026-11-10) spoke "[Cover]" as "Four", and dropped
     # "[Roulette Event]" and "[1st Place]" from the lines they open. A web novel's system
     # windows are written in exactly that form, so the brackets are removed and the words kept.
-    "breeze": {"punct": "comma", "square_brackets": "drop"},
+    # The full ghost-book render (2026-11-10) showed four more Breeze-only losses, each handled
+    # below by a rewrite that keeps every word (see _breeze_text): a lower-case word opening the
+    # line ("one- Stations…", "first Place : …") was skipped; most round-bracketed phrases that
+    # are not a vocal event ("(Cheerful)", "(twelve hours)") were skipped; and a long unpunctuated
+    # repeat ("Die Die Die …" x108, "Magic Bunny Zone" x11) ran away into babble on every take.
+    "breeze": {"punct": "comma", "square_brackets": "drop", "breeze_text": True},
 }
 
 _SQUARE_BRACKETS = re.compile(r"[\[\]]")
+
+# A list marker opening a line: "1- Stations…", "3) Keep…". Rewritten as "1. " so it reads as a
+# numbered item ("One. Stations…") rather than a lower-case word glued to a dash.
+_LIST_MARKER = re.compile(r"^(\s*)(\d{1,3})\s*[-–)]\s+(?=\S)", re.M)
+
+# Breeze's own vocal events (its README: "(laugh)", "(cough)", "(clears throat)", "(sigh)"). It
+# PERFORMS these rather than reading them, so they stay in parentheses; every other
+# parenthesized phrase is read as words between commas.
+_VOCAL_EVENTS = frozenset(
+    {"laugh", "laughs", "laughing", "cough", "coughs", "coughing", "clears throat", "sigh", "sighs"}
+)
+_ROUND = re.compile(r"\(([^()]*)\)")
+# Where a line already pauses or stops, so a folded bracket adds no comma of its own.
+_PAUSED = frozenset(".!?,;:“”‘’\"'«»")
+
+# A word, or a group of up to three words, said ten or more times in a row with nothing between
+# them. Breeze lost its place in both such runs of the ghost book ("Die" x108 became 71 s of
+# babble, "Magic Bunny Zone" x11 became 21 s), while 8 x "beep" read fine; commas give it beats.
+_REPEAT_RUN = re.compile(r"\b(\w+(?:\s+\w+){0,2}?)(?:\s+\1\b){9,}")  # smallest unit first
+
+
+def _list_markers(text: str) -> str:
+    return _LIST_MARKER.sub(r"\1\2. ", text)
+
+
+def _fold_round_brackets(text: str) -> str:
+    """``(phrase)`` -> ``, phrase,``, without a comma where the line already starts, ends or
+    pauses. Vocal events and wordless brackets ("(!)") are left as they are."""
+    out = ""
+    at = 0
+    for m in _ROUND.finditer(text):
+        inner = m.group(1).strip()
+        if not any(c.isalnum() for c in inner) or inner.lower() in _VOCAL_EVENTS:
+            continue
+        head = (out + text[at : m.start()]).rstrip()
+        tail = text[m.end() :].lstrip()
+        if not head:
+            lead = ""
+        elif head[-1] in _PAUSED:
+            lead = " "
+        else:
+            lead = ", "
+        trail = "" if not tail or tail[0] in _PAUSED else ", "
+        out = head + lead + inner + trail
+        at = len(text) - len(tail)
+    return out + text[at:]
+
+
+def _comma_repeats(text: str) -> str:
+    def beats(m: re.Match) -> str:
+        unit = m.group(1)
+        count = len(re.findall(rf"(?:^|\s){re.escape(unit)}\b", m.group(0)))
+        return ", ".join([unit] * count)
+
+    return _REPEAT_RUN.sub(beats, text)
+
+
+def _capitalize_start(text: str) -> str:
+    """Upper-case the line's first letter, unless a digit comes first."""
+    for i, c in enumerate(text):
+        if c.isdigit():
+            return text
+        if c.isalpha():
+            return text[:i] + c.upper() + text[i + 1 :]
+    return text
+
+
+def _opens_with_digit(text: str) -> bool:
+    """Whether the line's first letter-or-digit is a digit ("1- …", "[1st Place] …")."""
+    return next((c.isdigit() for c in text if c.isalnum()), False)
+
+
+def _breeze_text(text: str, *, digit_start: bool) -> str:
+    text = _comma_repeats(_fold_round_brackets(text))
+    # Only a line whose opening word the number pass wrote: a lower-case opening word in the
+    # source ("trying not to look…", after a quote) read fine and keeps its cache key.
+    return _capitalize_start(text) if digit_start else text
 
 
 def profile_for(engine_id: str | None) -> str:
@@ -144,10 +227,14 @@ def apply_profile(text: str, profile: str, *, lexicon: "CompiledLexicon | None" 
     # spoken-word string (one whisper reference). IPA inside is Kokoro-only (see CompiledLexicon).
     if lexicon is not None:
         text = lexicon.apply(text, profile=profile)
+    if opts.get("breeze_text"):
+        text = _list_markers(text)  # before the numbers: it rewrites the digits' marker
+    digit_start = _opens_with_digit(text)
     text = _abbreviations(text)
     text = expand_roman_numerals(text)
     text = expand_percent(text)
     text = expand_currency(text)
+    text = expand_times(text)
     text = expand_decades(text)
     text = expand_ordinals(text)
     text = expand_numbers(text)
@@ -155,4 +242,7 @@ def apply_profile(text: str, profile: str, *, lexicon: "CompiledLexicon | None" 
     if opts.get("square_brackets") == "drop":
         # the marks only: every word stays, so the whisper reference is the same word string
         text = _SQUARE_BRACKETS.sub(" ", text)
-    return _collapse_whitespace(text)
+    text = _collapse_whitespace(text)
+    if opts.get("breeze_text"):
+        text = _breeze_text(text, digit_start=digit_start)
+    return text

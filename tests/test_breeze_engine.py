@@ -6,6 +6,7 @@ tests: it records requests and writes the handoff WAV, so the readback path runs
 
 import hashlib
 import os
+import re
 import sys
 from types import SimpleNamespace
 
@@ -161,11 +162,55 @@ def test_text_profile_drops_square_brackets_and_keeps_their_words():
     assert spoken("[Welcome, explorer.][Stage 2]") == "Welcome, explorer. Stage two"
     # the words are the same as every other engine's, so whisper scores against the same text
     line = "[1st Place] : A <Real> Merch Box"
-    words = lambda t: t.replace("[", " ").replace("]", " ").split()  # noqa: E731
-    assert spoken(line).split() == words(normalize_text(line, profile="qwen3tts"))
+    # (case aside: Breeze capitalizes a line's opening number word, "First Place")
+    words = lambda t: t.lower().replace("[", " ").replace("]", " ").split()  # noqa: E731
+    assert words(spoken(line)) == words(normalize_text(line, profile="qwen3tts"))
     # only Breeze: the other engines read bracketed text and keep their cache keys
     for profile in ("default", "kokoro", "chatterbox", "indextts2", "qwen3tts"):
         assert "[Cover]" in normalize_text("[Cover] page", profile=profile)
+
+
+# Real ghost-book lines Breeze dropped words from, or ran away on (full render, 2026-11-10).
+BREEZE_REWRITES = [
+    # a list marker / a number opening the line: the lower-case first word was skipped
+    ("1- Keep your admission wristband clean!", "One. Keep your admission wristband clean!"),
+    ("3) Oil", "Three. Oil"),
+    ("[1st Place] : Dark Exploration Records", "First Place : Dark Exploration Records"),
+    ("98 sessions!", "Ninety-eight sessions!"),
+    # round brackets that are not a vocal event: read as words between commas
+    ("(Cheerful) Fantasyland Admission Ticket", "Cheerful, Fantasyland Admission Ticket"),
+    ("throughout the night (12 hours).", "throughout the night, twelve hours."),
+    ("One (1) head : Causes headaches.", "One, one, head : Causes headaches."),
+    ("explore the ‘Darkness(urban legends)’.", "explore the ‘Darkness, urban legends’."),
+    ("be crazy.’ (Approx. 900 USD)", "be crazy.’ Approx. nine hundred USD"),
+    ("(12:12) 7:12 a.m. passed", "Twelve twelve, seven twelve a.m. passed"),
+    # vocal events are performed, and a wordless bracket is left alone
+    ("He paused (sigh) and left (!).", "He paused (sigh) and left (!)."),
+    ("(clears throat) Ahem.", "(clears throat) Ahem."),
+    # a long unpunctuated repeat: commas give the beats (it ran away into babble)
+    ("Die " * 10, ", ".join(["Die"] * 10)),
+    ("Magic Bunny Zone " * 10, ", ".join(["Magic Bunny Zone"] * 10)),
+    # ...but a short one read fine and is left as it is
+    ("beep " * 8, " ".join(["beep"] * 8)),
+    # a lower-case opening word in the source read fine: no capital (its cache key stays)
+    ("trying not to look too awkward.", "trying not to look too awkward."),
+]
+
+
+@pytest.mark.parametrize("raw,spoken", BREEZE_REWRITES)
+def test_breeze_rewrites_keep_every_word(raw, spoken):
+    assert normalize_text(raw, profile="breeze") == spoken
+    # the same words, in the same order, as the shared whisper reference
+    words = lambda t: re.findall(r"[^\W_]+", t.lower())  # noqa: E731
+    assert words(spoken) == words(normalize_text(raw, profile="default"))
+    assert normalize_text(spoken, profile="breeze") == spoken  # idempotent
+
+
+def test_breeze_rewrites_leave_other_engines_alone():
+    # the rewrites are Breeze's: every other engine keeps its text, and so its cache keys
+    assert normalize_text("1- Keep it (Cheerful)", profile="qwen3tts") == "one- Keep it (Cheerful)"
+    assert normalize_text("Die " * 10, profile="kokoro") == " ".join(["Die"] * 10)
+    assert normalize_text("98 sessions!", profile="indextts2") == "ninety-eight sessions!"
 
 
 def test_config_defaults_and_settings():
