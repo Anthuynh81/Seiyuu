@@ -10,6 +10,7 @@ import unicodedata
 from typing import TYPE_CHECKING
 
 from seiyuu.normalize.numbers import (
+    cardinal,
     expand_currency,
     expand_decades,
     expand_numbers,
@@ -141,6 +142,9 @@ _SQUARE_BRACKETS = re.compile(r"[\[\]]")
 # numbered item ("One. Stations…") rather than a lower-case word glued to a dash.
 _LIST_MARKER = re.compile(r"^(\s*)(\d{1,3})\s*[-–)]\s+(?=\S)", re.M)
 
+# A countdown or duration, "00:00:07": beats between the numbers, or Breeze drops a "zero".
+_COUNTDOWN = re.compile(r"(?<![\d:])\d{1,2}(?::\d{2}){2}(?![\d:])")
+
 # Breeze's own vocal events (its README: "(laugh)", "(cough)", "(clears throat)", "(sigh)"). It
 # PERFORMS these rather than reading them, so they stay in parentheses; every other
 # parenthesized phrase is read as words between commas.
@@ -155,6 +159,10 @@ _PAUSED = frozenset(".!?,;:“”‘’\"'«»")
 # them. Breeze lost its place in both such runs of the ghost book ("Die" x108 became 71 s of
 # babble, "Magic Bunny Zone" x11 became 21 s), while 8 x "beep" read fine; commas give it beats.
 _REPEAT_RUN = re.compile(r"\b(\w+(?:\s+\w+){0,2}?)(?:\s+\1\b){9,}")  # smallest unit first
+
+
+def _say_countdown(match: re.Match) -> str:
+    return ", ".join(cardinal(int(part)) for part in match.group(0).split(":"))
 
 
 def _list_markers(text: str) -> str:
@@ -235,6 +243,8 @@ def apply_profile(text: str, profile: str, *, lexicon: "CompiledLexicon | None" 
     text = expand_percent(text)
     text = expand_currency(text)
     text = expand_times(text)
+    if opts.get("breeze_text"):
+        text = _COUNTDOWN.sub(_say_countdown, text)
     text = expand_decades(text)
     text = expand_ordinals(text)
     text = expand_numbers(text)

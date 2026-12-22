@@ -190,6 +190,8 @@ BREEZE_REWRITES = [
     # a long unpunctuated repeat: commas give the beats (it ran away into babble)
     ("Die " * 10, ", ".join(["Die"] * 10)),
     ("Magic Bunny Zone " * 10, ", ".join(["Magic Bunny Zone"] * 10)),
+    # a countdown: beats between the numbers
+    ("00:00:07", "Zero, zero, seven"),
     # ...but a short one read fine and is left as it is
     ("beep " * 8, " ".join(["beep"] * 8)),
     # a lower-case opening word in the source read fine: no capital (its cache key stays)
@@ -747,6 +749,18 @@ def test_a_long_line_is_spoken_in_pieces_and_joined(tmp_path):
     gap = audio.samples[first : first + round(PIECE_GAP_SECONDS * sr)]
     assert not gap.any()  # a silent pause between the pieces
     assert engine.split_lines == 1 and engine.capped_lines == 0
+
+
+def test_a_long_chant_is_spoken_in_groups_with_a_seed_each(tmp_path):
+    _voice(tmp_path)
+    transport = FakeTransport(_by_length)
+    engine = _engine(tmp_path, lambda: transport)
+    text = "Stop! " + ", ".join(["Die"] * 14) + ", they said."
+    engine.synthesize(text, "hero_1a2b", _bound(tmp_path, seed=7))
+    spoken = [r for r in transport.requests if r["cmd"] == "synthesize"]
+    assert " ".join(r["text"] for r in spoken) == text
+    assert [r["text"].count("Die") for r in spoken] == [6, 6, 2]
+    assert [r["seed"] for r in spoken] == [7, 8, 9]  # one seed would loop one recording
 
 
 def test_a_line_at_the_limit_is_still_one_request_with_its_text_untouched(tmp_path):

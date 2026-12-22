@@ -56,6 +56,7 @@ from seiyuu.engines.breeze_worker import (
     GEN_RECIPE,
     PIECE_GAP_SECONDS,
     PROTOCOL_VERSION,
+    split_chants,
     split_long_text,
 )
 from seiyuu.engines.indextts2_engine import (
@@ -536,18 +537,24 @@ class BreezeEngine(TTSEngine):
             "seed": settings.get("seed"),
             **self._direction(voice, settings),
         }
-        pieces = split_long_text(text)
+        chants = split_chants(text)
+        pieces = [piece for chant in chants for piece in split_long_text(chant)]
         if len(pieces) == 1:
             return self._run({**request, "text": text}, f"voice {voice!r}, text {text[:80]!r}")
-        # A line too long for the model's window: one request per piece, the SAME reference,
-        # seed and direction for each (one performance; a validation retry re-seeds the whole
-        # line), joined with a sentence's pause. A piece the worker refuses fails the line.
+        # A long chant, or a line too long for the model's window: one request per piece, the
+        # SAME reference and direction for each (one performance; a validation retry re-seeds
+        # the whole line), and the same seed except between the groups of a chant, joined with
+        # a sentence's pause. A piece the worker refuses fails the line.
         capped_before = self.capped_lines
         parts: list[np.ndarray] = []
         rate = BREEZE_SAMPLE_RATE
         for n, piece in enumerate(pieces, 1):
             what = f"voice {voice!r}, piece {n} of {len(pieces)}, text {piece[:80]!r}"
-            samples, rate = self._run({**request, "text": piece}, what)
+            message = {**request, "text": piece}
+            if len(chants) > 1 and request["seed"] is not None:
+                # the groups of a chant are the same words: one seed would loop one recording
+                message["seed"] = request["seed"] + n - 1
+            samples, rate = self._run(message, what)
             if parts:
                 parts.append(np.zeros(round(PIECE_GAP_SECONDS * rate), dtype=np.float32))
             parts.append(np.asarray(samples, dtype=np.float32))

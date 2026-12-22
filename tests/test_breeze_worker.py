@@ -840,3 +840,19 @@ def test_design_needs_text_and_a_description(breeze, tmp_path):
     with pytest.raises(w.RequestError, match="no text left"):
         handle.design(text="  ", instruction="Warm.", out_path=str(tmp_path / "d.wav"))
     assert breeze.loads == []  # refused before the 8 GB load
+
+
+@pytest.mark.parametrize("unit,times", [("Die", 108), ("Magic Bunny Zone", 11), ("no", 10)])
+def test_split_chants_groups_a_long_repeat_and_keeps_every_word(unit, times):
+    text = "Then: " + ", ".join([unit] * times) + "!"
+    pieces = w.split_chants(text)
+    assert " ".join(pieces) == text
+    assert max(p.count(unit) for p in pieces) == w.CHANT_GROUP
+    assert len(pieces) == -(-times // w.CHANT_GROUP)
+
+
+@pytest.mark.parametrize(
+    "text", ["", "Hello there.", ", ".join(["no"] * 9), "one, two, three, four, five, six, seven"]
+)
+def test_split_chants_leaves_other_lines_whole(text):
+    assert w.split_chants(text) == [text]
