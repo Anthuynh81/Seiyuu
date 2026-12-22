@@ -13,11 +13,12 @@ import {
 import type { CloneDraftOut, DesignOut, VoiceAssignment, VoiceFor, VoiceOut } from "../../api/types";
 import { TalkDialog } from "../../components/Dialog";
 import { PlainError } from "../../components/PlainError";
+import { SCREENS } from "../../lib/glossary";
 import { readStored, writeStored } from "../../lib/storage";
 import { CloneForm, type CloneFields } from "./CloneForm";
 import { CloneListen } from "./CloneListen";
 import { DesignTakes } from "./DesignTakes";
-import { LIMITS, whoFor } from "./newVoice";
+import { castTargetGone, LIMITS, whoFor } from "./newVoice";
 import { UnfinishedDesigns } from "./UnfinishedDesigns";
 import { useDesignRun } from "./useDesignRun";
 
@@ -58,9 +59,16 @@ export function NewVoiceDialog({
   // every field lives here, not in its tab: a tab that isn't shown is unmounted
   const [step, setStep] = useState<Step>(designId ? { at: "takes", designId } : { at: "form" });
   const [way, setWay] = useState<Way>("describe");
-  const [name, setName] = useState(windowFor?.name ?? "");
-  const [typed, setTyped] = useState<string | null>(null); // null: still the suggested description
-  const description = typed ?? forCharacter?.description?.slice(0, LIMITS.description) ?? "";
+  // the design last gone back from, in a window without a character of its own: what is made
+  // next is for the same character
+  const [leftDesign, setLeftDesign] = useState<DesignOut | null>(null);
+  const formFor = windowFor ?? leftDesign?.for_character ?? null;
+  // null: nothing typed yet, still the suggestion
+  const [typedName, setTypedName] = useState<string | null>(null);
+  const name = typedName ?? windowFor?.name ?? leftDesign?.name ?? "";
+  const [typed, setTyped] = useState<string | null>(null);
+  const description =
+    typed ?? forCharacter?.description?.slice(0, LIMITS.description) ?? leftDesign?.description ?? "";
   const [line, setLine] = useState("");
   const [clone, setClone] = useState<CloneFields>(() => ({
     file: null,
@@ -68,6 +76,8 @@ export function NewVoiceDialog({
     permitted: false,
     attestedBy: readStored("seiyuu.attestedBy") ?? "",
   }));
+
+  const [discarded, setDiscarded] = useState(""); // the last voice discarded from the list, by name
 
   const start = useStartDesign();
   const resume = useResumeDesign();
@@ -79,7 +89,7 @@ export function NewVoiceDialog({
 
   const run = useDesignRun(step.at === "takes" ? step.designId : null);
   // a reopened design belongs to the character it was started for, whatever window it is in
-  const target = step.at === "takes" ? (run.design?.for_character ?? null) : windowFor;
+  const target = step.at === "takes" ? (run.design?.for_character ?? null) : formFor;
 
   // The unsaved draft goes with the window, however it goes (closed, left by browser Back).
   const draftId = useRef<string | null>(null);
@@ -127,7 +137,7 @@ export function NewVoiceDialog({
         description: description.trim(),
         sample_text: line.trim() || undefined,
         takes: 3,
-        for_character: windowFor ?? undefined,
+        for_character: formFor ?? undefined,
       },
       { onSuccess: (out) => setStep({ at: "takes", designId: out.design.design_id }) },
     );
@@ -156,13 +166,14 @@ export function NewVoiceDialog({
   const saveClone = async (id: string) => {
     draftId.current = null; // the server's to remove from here on
     const voice = await saveDraft.mutateAsync({ draftId: id, name: name.trim() }).catch(() => null);
-    if (voice !== null) return finish(voice, windowFor);
+    if (voice !== null) return finish(voice, formFor);
     draftId.current = id; // not saved: still ours
     if (!open.current) dropDraft();
   };
 
   const backToForm = () => {
     dropDraft();
+    if (step.at === "takes" && !windowFor) setLeftDesign(run.design ?? null);
     setStep({ at: "form" });
   };
 
@@ -170,6 +181,11 @@ export function NewVoiceDialog({
   const settling = keep.isPending || saveDraft.isPending || cast.isPending;
   const named = name.trim() !== "";
   const starting = start.isPending || makeDraft.isPending;
+  const gone = castTargetGone(cast.error); // "try again" turns into "done"
+  const stage = {
+    step: saved?.target ? (gone ? "gone" : "cast") : saved && step.at === "listen" ? "saved" : step.at,
+    busy: settling || starting || resume.isPending,
+  };
   const title = target ? `New voice for ${whoFor(target)}` : "New voice";
   const nameField = (
     <>
@@ -179,7 +195,7 @@ export function NewVoiceDialog({
         type="text"
         maxLength={LIMITS.name}
         value={name}
-        onChange={(e) => setName(e.target.value)}
+        onChange={(e) => setTypedName(e.target.value)}
         placeholder="Old janitor"
       />
     </>
@@ -191,25 +207,38 @@ export function NewVoiceDialog({
     const { voice, target: castFor } = saved;
     return (
       <TalkDialog
+        {...stage}
         title={`New voice for ${who}`}
         onClose={onClose}
         dismissable={!settling}
         footer={
-          <>
-            <button className="key quiet" disabled={settling} onClick={onClose}>
-              close
+          gone ? (
+            <button key="cast-done" className="key" onClick={onClose}>
+              done
             </button>
-            <button className="key" disabled={settling} onClick={() => void castVoice(voice, castFor)}>
-              {cast.isPending ? "casting…" : "try again"}
-            </button>
-          </>
+          ) : (
+            <>
+              <button key="cast-close" className="key quiet" disabled={settling} onClick={onClose}>
+                close
+              </button>
+              <button key="cast-again" className="key" disabled={settling} onClick={() => void castVoice(voice, castFor)}>
+                {cast.isPending ? "casting…" : "try again"}
+              </button>
+            </>
+          )
         }
       >
         <p role="status" className="m-0 text-ink-2">
           Saved <b>{voice.name}</b> to your voices.{" "}
-          {cast.error ? `It isn't ${who}'s voice yet.` : `Casting it for ${who}…`}
+          {gone === "character"
+            ? `${who} is no longer in this book's cast. Pick the voice for anyone on ${SCREENS.review}.`
+            : gone === "book"
+              ? "The book is no longer in your library. Pick the voice for anyone in another book."
+              : cast.error
+                ? `It isn't ${who}'s voice yet.`
+                : `Casting it for ${who}…`}
         </p>
-        <PlainError className="mt-3" error={cast.error} title="not cast yet" />
+        {!gone && <PlainError className="mt-3" error={cast.error} title="not cast yet" />}
       </TalkDialog>
     );
   }
@@ -217,17 +246,18 @@ export function NewVoiceDialog({
   if (step.at === "takes") {
     return (
       <TalkDialog
+        {...stage}
         title={title}
         onClose={onClose}
         dismissable={!settling}
         footer={
           <>
             {!saved && (
-              <button className="key quiet" disabled={settling} onClick={backToForm}>
+              <button key="takes-back" className="key quiet" disabled={settling} onClick={backToForm}>
                 back
               </button>
             )}
-            <button className="key" disabled={settling} onClick={onClose}>
+            <button key="takes-close" className="key" disabled={settling} onClick={onClose}>
               {run.live ? "close (keeps going)" : saved ? "done" : "close"}
             </button>
           </>
@@ -249,20 +279,26 @@ export function NewVoiceDialog({
     const { draft } = step;
     return (
       <TalkDialog
+        {...stage}
         title={title}
         onClose={onClose}
         dismissable={!settling}
         footer={
           saved ? (
-            <button className="key" onClick={onClose}>
+            <button key="saved-done" className="key" onClick={onClose}>
               done
             </button>
           ) : (
             <>
-              <button className="key quiet" disabled={settling} onClick={backToForm}>
+              <button key="listen-back" className="key quiet" disabled={settling} onClick={backToForm}>
                 try a different clip
               </button>
-              <button className="key" disabled={settling || !named} onClick={() => void saveClone(draft.draft_id)}>
+              <button
+                key="listen-save"
+                className="key"
+                disabled={settling || !named}
+                onClick={() => void saveClone(draft.draft_id)}
+              >
                 {saveDraft.isPending ? "saving…" : "save voice"}
               </button>
             </>
@@ -288,19 +324,20 @@ export function NewVoiceDialog({
   const canClone = named && clone.file !== null && clone.permitted && clone.attestedBy.trim() !== "" && !starting;
   return (
     <TalkDialog
+      {...stage}
       title={title}
       onClose={onClose}
       footer={
         <>
-          <button className="key quiet" onClick={onClose}>
+          <button key="form-cancel" className="key quiet" onClick={onClose}>
             cancel
           </button>
           {way === "describe" ? (
-            <button className="key" disabled={!canDescribe} onClick={makeTakes}>
+            <button key="form-make" className="key" disabled={!canDescribe} onClick={makeTakes}>
               {start.isPending ? "starting…" : "make 3 takes"}
             </button>
           ) : (
-            <button className="key" disabled={!canClone} onClick={() => void cloneAndHear()}>
+            <button key="form-clone" className="key" disabled={!canClone} onClick={() => void cloneAndHear()}>
               {makeDraft.isPending ? "cloning…" : "clone and hear it"}
             </button>
           )}
@@ -308,6 +345,9 @@ export function NewVoiceDialog({
       }
     >
       {nameField}
+      <p role="status" className="sr-only">
+        {discarded && `Discarded ${discarded}.`}
+      </p>
       <Tabs selectedKey={way} onSelectionChange={(key) => setWay(key as Way)}>
         <TabList aria-label="how to make the voice" className="modewrap mb-1 mt-3.5">
           <Tab id="describe" className={tabClass}>
@@ -320,7 +360,11 @@ export function NewVoiceDialog({
         {/* what was sent stays as sent while the reply is on its way */}
         <TabPanel id="describe" className="pt-2 outline-none">
           <fieldset disabled={starting} className="m-0 min-w-0 border-0 p-0">
-            <UnfinishedDesigns only={windowFor} onOpen={(id) => setStep({ at: "takes", designId: id })} />
+            <UnfinishedDesigns
+              only={windowFor}
+              onOpen={(id) => setStep({ at: "takes", designId: id })}
+              onDiscarded={setDiscarded}
+            />
             <label htmlFor="design-description">describe the voice</label>
             <textarea
               id="design-description"

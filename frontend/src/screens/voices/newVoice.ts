@@ -1,6 +1,7 @@
 import { ApiError } from "../../api/client";
 import type { DesignOut, VoiceFor } from "../../api/types";
 import { NARRATOR_ROW } from "../../api/types";
+import { explainFailure, failureOf } from "../../lib/glossary";
 
 /** Pure helpers for the New voice window. */
 
@@ -34,6 +35,14 @@ export const clipNeedsWords = (err: unknown): boolean =>
   err instanceof ApiError && err.code === "invalid" && /or clone on /i.test(err.message);
 
 export const isGone = (err: unknown): boolean => err instanceof ApiError && err.code === "not_found";
+
+/** A refused cast that no second try can mend: who or what it was for is gone. A 404 is also how
+    the server says a book's speakers were cleared, which can be mended. */
+export function castTargetGone(err: unknown): "character" | "book" | null {
+  const { id } = explainFailure(failureOf(err));
+  if (id === "unknown_character") return "character";
+  return id === "not_found" ? "book" : null;
+}
 
 /** Two requests on a design are refused with the general code "conflict" (which elsewhere
     means a series name is taken): the caller says what it means there. */

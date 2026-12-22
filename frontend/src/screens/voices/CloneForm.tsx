@@ -3,14 +3,17 @@ import { useRef } from "react";
 import { PlainError } from "../../components/PlainError";
 import { clipNeedsWords, LIMITS } from "./newVoice";
 
-/** What the Clone tab asks for. Held by the window, so it survives a tab switch and a second
-    try with another clip. */
+/** What the Clone tab asks for. Held by the window, so it survives a tab switch and going
+    back from the listen step. */
 export interface CloneFields {
   file: File | null;
   transcript: string;
   permitted: boolean;
   attestedBy: string;
 }
+
+const sameFile = (a: File, b: File) =>
+  a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
 
 export function CloneForm({
   fields,
@@ -46,7 +49,10 @@ export function CloneForm({
           hidden
           onChange={(e) => {
             const file = e.target.files?.[0];
-            if (file) onChange({ file }); // cancelling the picker keeps the one chosen before
+            if (!file) return; // cancelling the picker keeps the one chosen before
+            // the words and the permission belong to the recording, not to the form
+            const another = fields.file !== null && !sameFile(fields.file, file);
+            onChange(another ? { file, transcript: "", permitted: false } : { file });
           }}
         />
       </div>

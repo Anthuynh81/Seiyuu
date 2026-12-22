@@ -2,7 +2,7 @@ import type { DesignOut } from "../../api/types";
 
 const MAX_NAMED = 3; // more than this and the window's own list shows them better
 
-/** The one line above the voice list saying described voices still need a take picked. */
+/** The one line above the voice list saying which described voices are not finished. */
 export function WaitingDesigns({
   designs,
   onOpen,
@@ -14,10 +14,12 @@ export function WaitingDesigns({
 }) {
   if (designs.length === 0) return null;
   const making = designs.filter((d) => d.live_job_id !== null).length;
-  const waiting = designs.length - making;
+  const stopped = designs.filter((d) => d.live_job_id === null && d.takes.length === 0).length;
+  const waiting = designs.length - making - stopped;
   const says = [
     waiting > 0 && `${waiting} voice${waiting === 1 ? " is" : "s are"} waiting for you to pick a take`,
     making > 0 && `${making} voice${making === 1 ? " is" : "s are"} being made`,
+    stopped > 0 && `${stopped} voice${stopped === 1 ? "" : "s"} stopped before any take was made`,
   ].filter(Boolean);
   return (
     <div className="caststrip flex-wrap text-xs" role="region" aria-label="unfinished voices">

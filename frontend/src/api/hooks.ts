@@ -1026,7 +1026,13 @@ export function useDiscardDesign() {
   return useMutation({
     mutationFn: (designId: string) =>
       api<void>(`/api/designs/${encodeURIComponent(designId)}`, { method: "DELETE" }),
-    onSettled: () => qc.invalidateQueries({ queryKey: ["designs", "unfinished"] }),
+    onSettled: (_out, error, designId) => {
+      // its takes are gone (or already were): a link to it must not show the ones read before
+      if (!error || (error instanceof ApiError && error.code === "not_found")) {
+        qc.removeQueries({ queryKey: designKey(designId) });
+      }
+      return qc.invalidateQueries({ queryKey: ["designs", "unfinished"] });
+    },
   });
 }
 
@@ -1046,8 +1052,13 @@ export function useKeepDesignTake() {
   return useMutation({
     mutationFn: ({ designId, ...body }: { designId: string; take: number; name?: string }) =>
       postJson<VoiceOut>(`/api/designs/${encodeURIComponent(designId)}/keep`, body),
-    onSuccess: (voice) => {
+    onSuccess: (voice, { designId, take }) => {
       addVoice(qc, voice);
+      // now, not after the refetch: until then the take could be kept a second time
+      qc.setQueryData<DesignOut>(
+        designKey(designId),
+        (d) => d && { ...d, takes: d.takes.map((t) => (t.take === take ? { ...t, kept_voice_id: voice.voice_id } : t)) },
+      );
       qc.invalidateQueries({ queryKey: ["designs"] });
     },
   });

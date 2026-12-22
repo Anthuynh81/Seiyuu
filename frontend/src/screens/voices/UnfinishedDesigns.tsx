@@ -1,18 +1,22 @@
 import { useState } from "react";
+import { flushSync } from "react-dom";
 
 import { useBooks, useDiscardDesign, useUnfinishedDesigns } from "../../api/hooks";
 import type { DesignOut } from "../../api/types";
 import { PlainError, PlainErrorLine } from "../../components/PlainError";
-import { designState, isConflict, whoFor } from "./newVoice";
+import { designState, isConflict, isGone, whoFor } from "./newVoice";
 
 /** Voices described earlier that no take was picked for: open one again, or discard it. In a
     character's window only that character's; otherwise all, each saying who it is for. */
 export function UnfinishedDesigns({
   only,
   onOpen,
+  onDiscarded,
 }: {
   only: { book_id: string; character_id: string } | null;
   onOpen: (designId: string) => void;
+  /** one is gone for good (the window says so: this list may be gone with it) */
+  onDiscarded: (name: string) => void;
 }) {
   const list = useUnfinishedDesigns();
   const books = useBooks();
@@ -33,11 +37,28 @@ export function UnfinishedDesigns({
     const title = books.data?.books.find((b) => b.book_id === d.for_character?.book_id)?.title;
     return `for ${whoFor(d.for_character)}${title ? `, ${title}` : ""}`;
   };
+  /** Stop asking. The button just pressed goes away, so the focus moves to the first of these
+      elements that can take it. */
+  const answered = (...ids: string[]) => {
+    flushSync(() => setAsking(null));
+    ids
+      .map((id) => document.getElementById(id))
+      .find((el) => el !== null && !el.matches(":disabled"))
+      ?.focus();
+  };
+  const discardForGood = (d: DesignOut, neighbour: DesignOut | undefined) =>
+    discard.mutate(d.design_id, {
+      onSettled: (_out, error) => {
+        if (error && !isGone(error)) return answered(`discard-${d.design_id}`, `open-${d.design_id}`);
+        onDiscarded(d.name);
+        answered(`open-${neighbour?.design_id}`, "design-description");
+      },
+    });
   return (
     <div className="mb-3 border-b border-hairline pb-2">
       <div className="tag">Unfinished</div>
-      <ul className="m-0 list-none p-0" aria-label="unfinished voices">
-        {designs.map((d) => {
+      <ul className="m-0 max-h-[180px] list-none overflow-y-auto p-0" aria-label="unfinished voices">
+        {designs.map((d, i) => {
           const id = d.design_id;
           return (
             <li key={id} className="py-1.5" aria-label={d.name}>
@@ -53,22 +74,23 @@ export function UnfinishedDesigns({
                       className="link"
                       autoFocus
                       disabled={discard.isPending}
-                      onClick={() => discard.mutate(id, { onSettled: () => setAsking(null) })}
+                      onClick={() => discardForGood(d, designs[i + 1] ?? designs[i - 1])}
                     >
                       yes
                     </button>{" "}
                     /{" "}
-                    <button className="link" disabled={discard.isPending} onClick={() => setAsking(null)}>
+                    <button className="link" disabled={discard.isPending} onClick={() => answered(`discard-${id}`)}>
                       no
                     </button>
                   </span>
                 ) : (
                   <span className="flex-none">
-                    <button className="link" onClick={() => onOpen(id)}>
+                    <button id={`open-${id}`} className="link" onClick={() => onOpen(id)}>
                       open
                     </button>{" "}
                     ·{" "}
                     <button
+                      id={`discard-${id}`}
                       className="link"
                       disabled={d.live_job_id !== null}
                       title={d.live_job_id !== null ? "it can be discarded once it stops being made" : undefined}

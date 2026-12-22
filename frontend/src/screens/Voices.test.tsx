@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import type { CharactersOverview, CloudSlotsOut, EngineVoicesOut, VoiceOut } from "../api/types";
-import { makeBook, makeDesign, makeJob } from "../test/fixtures";
+import { makeBook, makeDesign, makeJob, makeTake } from "../test/fixtures";
 import { errorResponse, jsonResponse, mockApi, renderWithProviders } from "../test/utils";
 import { Voices } from "./Voices";
 
@@ -207,6 +207,20 @@ describe("Voices", () => {
     await user.click(screen.getByRole("button", { name: "open the list" }));
     const dialog = await screen.findByRole("dialog", { name: "New voice" });
     expect(within(dialog).getAllByRole("listitem")).toHaveLength(4);
+  });
+
+  it("a voice with no takes at all is not waiting for a pick", async () => {
+    const none = { takes: [], recommended: null, incomplete: true };
+    const designs = [
+      makeDesign({ design_id: "111111111111", name: "Kim", ...none }),
+      makeDesign({ design_id: "222222222222", name: "Elena", takes: [makeTake(1)], incomplete: true }),
+    ];
+    mountServer().get("/api/designs", { designs });
+    renderWithProviders(<Voices />);
+    expect(
+      await screen.findByText("1 voice is waiting for you to pick a take · 1 voice stopped before any take was made"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "open Kim" })).toBeInTheDocument();
   });
 
   it("?design= opens its takes under its character's name; closing removes it without a history entry", async () => {

@@ -70,7 +70,7 @@ describe("explainFailure: raw codes → a sentence + a recourse", () => {
     "internal", "invalid", "lock_timeout", "not_cast", "not_found", "not_ready", "nothing_to_quote",
     "nothing_to_warm", "partial_delete", "payload_too_large", "payment_confirmation_required",
     "reclone_blocked", "render_active", "stage_prerequisite", "token_required",
-    "unsupported_media_type", "upstream", "upstream_error", "voice_exists", "voice_referenced",
+    "unknown_character", "unsupported_media_type", "upstream", "upstream_error", "voice_exists", "voice_referenced",
     // money.py gate_code()
     "quote_mismatch", "quote_used", "quote_expired", "quote_signature_invalid", "ceiling_exceeded",
     "cost_drift", "quote_refused",

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 import { createContext, type ReactElement, type ReactNode, useContext } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { vi } from "vitest";
@@ -44,6 +44,10 @@ export function renderWithProviders(
   }
   return { queryClient, router, ...render(ui, { wrapper: Wrapper }) };
 }
+
+/** A dialog ignores its footer for a moment after a step change (components/Dialog.tsx), so a
+    double click can't reach the next step's button. Wait that out before pressing one. */
+export const waitOutDoubleClick = () => act(() => new Promise<void>((r) => setTimeout(r, 380)));
 
 // -- fetch route mock ------------------------------------------------------------------------
 

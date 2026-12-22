@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
 import { useDesign, useJob } from "../../api/hooks";
+import { isGone } from "./newVoice";
 
 /** A design and the job making its takes, whether it was just started here or is being
     reopened. The job is remembered once seen: the design stops naming it the moment it ends,
@@ -13,8 +14,10 @@ export function useDesignRun(designId: string | null) {
   const job = useJob(jobId);
   // a job that can't be read at all (its row is gone) isn't running
   const jobLive = jobId !== null && (job.data ? !job.data.is_terminal : !job.isError);
-  const design = useDesign(designId, jobLive);
-  const namedJob = design.data?.live_job_id ?? null;
+  const read = useDesign(designId, jobLive);
+  // discarded meanwhile: the takes read before that are gone too
+  const design = isGone(read.error) ? undefined : read.data;
+  const namedJob = design?.live_job_id ?? null;
   useEffect(() => {
     if (designId && namedJob) setFollowed({ designId, jobId: namedJob });
   }, [designId, namedJob]);
@@ -27,12 +30,12 @@ export function useDesignRun(designId: string | null) {
 
   const live = jobId !== null ? jobLive : namedJob !== null;
   return {
-    design: design.data,
-    error: design.data ? null : design.error,
+    design,
+    error: design ? null : read.error,
     live,
     progress: job.data?.progress_text ?? "",
     failed: job.data?.state === "failed" ? (job.data.error ?? "the design job failed") : null,
-    canResume: design.data !== undefined && design.data.incomplete && !live && namedJob === null,
+    canResume: design !== undefined && design.incomplete && !live && namedJob === null,
   };
 }
 
