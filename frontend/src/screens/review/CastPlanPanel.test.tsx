@@ -12,6 +12,7 @@ import {
   narratorSharesVoice,
   oneLine,
   rowStatus,
+  rowsToCast,
   rowsToDesign,
   shareTargets,
 } from "./castPlan";
@@ -340,5 +341,42 @@ describe("castPlan helpers", () => {
     expect(rowStatus(p, row({ keep_current: true }))).toBe("keeps its current voice");
     expect(rowStatus(p, row({ design_id: "x" }))).toMatch(/interrupted/);
     expect(shareTargets(p, p.rows[1]).map((r) => r.character_id)).toEqual(["ghost"]); // not itself, not a sharer
+  });
+});
+
+describe("rowsToCast", () => {
+  const designed = plan({
+    narrator: row({ character_id: NARRATOR_ROW, name: "Narrator", same_as: "kim" }),
+    rows: [row({ voice_id: "kim_v" }), row({ character_id: "ghost", name: "Ghost", voice_id: "ghost_v" })],
+  });
+
+  it("is empty when everyone has the voice the plan gives them", () => {
+    expect(rowsToCast(designed, cast("kim_v"))).toEqual([]);
+    expect(rowsToCast(designed, null)).toEqual([]);
+  });
+
+  it("names a row cast with another voice, unless it keeps that voice", () => {
+    const picked = { ...cast("kim_v"), assignments: { kim: "kim_v", ghost: "mine" } };
+    expect(rowsToCast(designed, picked).map((r) => r.name)).toEqual(["Ghost"]);
+    const kept = { ...designed, rows: designed.rows.map((r) => ({ ...r, keep_current: r.character_id === "ghost" })) };
+    expect(rowsToCast(kept, picked)).toEqual([]);
+  });
+
+  it("a row that shares with a kept voice wants that voice", () => {
+    const kept = { ...designed, rows: designed.rows.map((r) => ({ ...r, keep_current: r.character_id === "kim" })) };
+    const picked = { ...cast("mine"), assignments: { kim: "mine", ghost: "ghost_v" } };
+    expect(rowsToCast(kept, picked)).toEqual([]);
+    expect(rowsToCast(kept, { ...picked, narrator_voice_id: "kim_v" }).map((r) => r.name)).toEqual(["Narrator"]);
+  });
+
+  it("offers the ready voices, and asks for unsaved casting to be saved first", async () => {
+    const user = userEvent.setup();
+    const server = mockApi().get(PLAN_URL, designed).post(`${PLAN_URL}/design`, describeJob({ kind: "design_cast" }), 202);
+    const picked = { ...cast("kim_v"), assignments: { kim: "kim_v", ghost: "mine" } };
+    renderWithProviders(<CastPlanPanel bookId={B} assignment={picked} unsavedEdits onClose={() => {}} />);
+    const use = await screen.findByRole("button", { name: "Use the designed voice for Ghost" });
+    expect(screen.getByText(/Save your casting first/)).toBeInTheDocument();
+    await user.click(use);
+    await waitFor(() => expect(server.lastCall("POST", "/design")).toBeDefined());
   });
 });

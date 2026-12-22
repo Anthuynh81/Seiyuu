@@ -11,6 +11,26 @@ export function rowsToDesign(plan: CastPlan): PlanRow[] {
   return planRows(plan).filter((r) => !r.keep_current && r.same_as === null && r.voice_id === null);
 }
 
+/** The voice a row is cast with today (the saved cast), or null. */
+export function castVoice(row: PlanRow, assignment: VoiceAssignment | null): string | null {
+  if (assignment === null) return null;
+  if (row.character_id === NARRATOR_ROW) return assignment.narrator_voice_id;
+  return assignment.assignments[row.character_id] ?? null;
+}
+
+/** Rows whose designed (or shared) voice is ready but not the one they are cast with: a pick
+    the user stopped keeping, or a share chosen after designing. Casting them needs no design. */
+export function rowsToCast(plan: CastPlan, assignment: VoiceAssignment | null): PlanRow[] {
+  if (assignment === null) return [];
+  return planRows(plan).filter((r) => {
+    if (r.keep_current) return false;
+    const source = r.same_as === null ? r : plan.rows.find((t) => t.character_id === r.same_as);
+    if (!source) return false;
+    const voice = r.same_as !== null && source.keep_current ? castVoice(source, assignment) : source.voice_id;
+    return voice !== null && voice !== castVoice(r, assignment);
+  });
+}
+
 /** Measured on the 3080 Ti: ~5 s per take once the model is loaded, ~1 min to load it. */
 export function designMinutes(rows: PlanRow[]): number {
   const takes = rows.reduce((n, r) => n + r.takes, 0);

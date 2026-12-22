@@ -658,6 +658,7 @@ export function useAssignment(bookId: string | null, attributed: boolean) {
 
 function invalidateCasting(qc: ReturnType<typeof useQueryClient>, bookId: string) {
   qc.invalidateQueries({ queryKey: ["assignment", bookId] });
+  qc.invalidateQueries({ queryKey: ["castPlan", bookId] }); // a hand pick is marked "keep" there
   qc.invalidateQueries({ queryKey: ["voices"] }); // draft creates auto-blend voices
   qc.invalidateQueries({ queryKey: ["books"] }); // the assigned stage flag flips
   qc.invalidateQueries({ queryKey: ["book", bookId] });
@@ -726,7 +727,11 @@ export function useSaveAssignment(bookId: string) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }),
-    onSuccess: () => invalidateCasting(qc, bookId),
+    onSuccess: (saved) => {
+      // now, not after the refetch: until then the screen would still count as unsaved
+      qc.setQueryData(["assignment", bookId], saved);
+      invalidateCasting(qc, bookId);
+    },
   });
 }
 

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { BrowserRouter } from "react-router-dom";
+import { createBrowserRouter, RouterProvider } from "react-router-dom";
 
 import App from "./App";
 import { PlayerProvider } from "./app/player";
@@ -26,14 +26,23 @@ const queryClient = new QueryClient({
   },
 });
 
+// One catch-all route: App keeps its own <Routes>. A data router is what lets a screen hold a
+// navigation back while it has unsaved work (useBlocker in Review), browser Back included.
+const router = createBrowserRouter([
+  {
+    path: "*",
+    element: (
+      <PlayerProvider>
+        <App />
+      </PlayerProvider>
+    ),
+  },
+]);
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <PlayerProvider>
-          <App />
-        </PlayerProvider>
-      </BrowserRouter>
+      <RouterProvider router={router} />
     </QueryClientProvider>
   </StrictMode>,
 );

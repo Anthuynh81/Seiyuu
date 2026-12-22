@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -2643,5 +2643,150 @@ describe("Review power tools", () => {
 
     expect(await within(drawer).findByText("A recording is running for this book; changes are paused until it finishes.")).toBeInTheDocument();
     expect(server.calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+  });
+});
+
+/* -------------------------------------------------- unsaved casting */
+
+describe("Review: unsaved casting", () => {
+  const picker = (name: RegExp) => screen.findByRole("button", { name });
+
+  /** Alice's voice changed in the picker, not saved. */
+  async function editAlice() {
+    const user = userEvent.setup();
+    const server = setupReview();
+    let current: VoiceAssignment = ASSIGNMENT;
+    server.on("GET", "/api/books/b1/assignment", () => jsonResponse(current));
+    server.on("PUT", "/api/books/b1/assignment", (_u, init) => {
+      current = { ...current, ...(JSON.parse(init!.body as string) as Partial<VoiceAssignment>) };
+      return jsonResponse(current);
+    });
+    const view = renderWithProviders(<Review />, { route: "/review?book=b1" });
+    const row = await screen.findByRole("row", { name: /Alice/ });
+    await user.click(within(row).getByRole("button", { name: /auto:Alice · kokoro/ }));
+    await user.click(within(await screen.findByRole("listbox")).getByRole("option", { name: "Narrator · kokoro" }));
+    await picker(/^save casting$/);
+    return { user, server, ...view, setServer: (a: VoiceAssignment) => (current = a) };
+  }
+
+  it("asks before leaving; staying keeps the change", async () => {
+    const { user, router } = await editAlice();
+    act(() => void router.navigate("/voices"));
+    const dialog = await screen.findByRole("dialog", { name: "Save your casting?" });
+    expect(router.state.location.pathname).toBe("/review");
+    await user.click(within(dialog).getByRole("button", { name: "stay here" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await picker(/^save casting$/)).toBeEnabled();
+    expect(router.state.location.pathname).toBe("/review");
+  });
+
+  it("saves and leaves", async () => {
+    const { user, router, server } = await editAlice();
+    act(() => void router.navigate("/review?book=b2"));
+    await user.click(await screen.findByRole("button", { name: "save and leave" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?book=b2"));
+    expect(server.lastCall("PUT", "/api/books/b1/assignment")).toBeDefined();
+  });
+
+  it("a refused save stays on the page", async () => {
+    const { user, router, server } = await editAlice();
+    server.error("PUT", "/api/books/b1/assignment", 409, "conflict", "a render is running");
+    act(() => void router.navigate("/voices"));
+    await user.click(await screen.findByRole("button", { name: "save and leave" }));
+    expect(await screen.findByText("couldn't save casting")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/review");
+  });
+
+  it("leaves without saving when told to, and never asks about moves inside the book", async () => {
+    const { user, router, server } = await editAlice();
+    act(() => void router.navigate("/review?book=b1&speaker=alice"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    act(() => void router.navigate("/voices"));
+    await user.click(await screen.findByRole("button", { name: "leave without saving" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/voices"));
+    expect(server.lastCall("PUT", "/api/books/b1/assignment")).toBeUndefined();
+  });
+
+  it("holds a tab close only while something is unsaved", async () => {
+    const { user } = await editAlice();
+    const closing = () => {
+      const e = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    expect(closing()).toBe(true);
+    await user.click(await picker(/^save casting$/));
+    await picker(/^saved ✓$/);
+    expect(closing()).toBe(false);
+  });
+
+  it("a new server cast keeps the unsaved change and takes the rest", async () => {
+    const { user, server, queryClient, setServer } = await editAlice();
+    setServer({ ...ASSIGNMENT, assignments: { ...ASSIGNMENT.assignments, bob: "v-new" } });
+    await act(() => queryClient.invalidateQueries({ queryKey: ["assignment", "b1"] }));
+    await user.click(await picker(/^save casting$/));
+    await waitFor(() => expect(server.lastCall("PUT", "/api/books/b1/assignment")).toBeDefined());
+    const sent = server.jsonBodyOf("PUT", "/api/books/b1/assignment") as VoiceAssignment;
+    expect(sent.assignments.bob).toBe("v-new");
+    expect(sent.assignments.alice).toBe("v-narr");
+  });
+
+  it("a draft that finishes after switching books does not touch the other book's cast", async () => {
+    const { user, server, router } = await editAlice();
+    registerBook(server, "b2", "Second");
+    const other = { ...ASSIGNMENT, book_id: "b2", assignments: { alice: "v-bob", bob: "v-bob" } };
+    server.get("/api/books/b2/assignment", other).get("/api/settings", { kokoro_default_voice: "af_heart" });
+    let reply = () => {};
+    const waiting = new Promise<void>((r) => (reply = r));
+    server.on("POST", "/api/books/b1/assignment/draft", async () => {
+      await waiting;
+      return jsonResponse({ assignment: ASSIGNMENT, created_voice_ids: [], edit_warnings: [] });
+    });
+    await user.click(screen.getByRole("button", { name: "reset cast…" }));
+    await user.click(
+      await within(await screen.findByRole("dialog")).findByRole("button", { name: "reset cast" }),
+    );
+    act(() => void router.navigate("/review?book=b2"));
+    await user.click(await screen.findByRole("button", { name: "leave without saving" }));
+    const aliceVoice = async () =>
+      within(await screen.findByRole("row", { name: /Alice/ })).findByRole("button", { name: /auto:Bob · kokoro/ });
+    await aliceVoice();
+    await act(async () => {
+      reply();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    await aliceVoice();
+    expect(await picker(/^saved ✓$/)).toBeInTheDocument();
+  });
+
+  it("using a designed take replaces an unsaved pick for that character", async () => {
+    const { user, server, setServer } = await editAlice();
+    const planRow = {
+      character_id: "alice", name: "Alice", line_count: 9, gender: "female", age: "adult",
+      description: "A bright voice.", sample_lines: ["Hello there."], sample_index: 0, same_as: null,
+      keep_current: false, takes: 1, edited: false, drafted_by: "llm", design_id: "d1", voice_id: "v-alice",
+    };
+    const castPlan = {
+      book_id: "b1", provider_id: "local", model_id: "m", prompt_version: "v1", first_person: false,
+      protagonist_suggestion: null, narrator: { ...planRow, character_id: "__narrator__", name: "Narrator" },
+      rows: [planRow], notes: [],
+      delivery: { enabled: false, inner_voice: "", narration: "", dialogue: "" },
+    };
+    const swapped = { ...ASSIGNMENT, assignments: { ...ASSIGNMENT.assignments, alice: "v-bob" } };
+    server.get("/api/books/b1/cast-plan", castPlan).get("/api/designs/d1", {
+      design_id: "d1",
+      takes: [{ take: 2, seed: 1, duration_s: 3, kept_voice_id: null, audio_url: "/t2.wav", recommended: false }],
+    });
+    server.on("POST", "/api/books/b1/cast-plan/rows/alice/take", () => {
+      setServer(swapped);
+      return jsonResponse({ plan: castPlan, assignment: swapped });
+    });
+    await user.click(screen.getByRole("button", { name: "Design voices" }));
+    const planAlice = await screen.findByRole("listitem", { name: "Alice" });
+    await user.click(within(planAlice).getByRole("button", { name: "hear takes" }));
+    await user.click(await screen.findByRole("button", { name: "use this take" }));
+    await picker(/^saved ✓$/);
+    const row = screen.getByRole("row", { name: /Alice/ });
+    expect(within(row).getByRole("button", { name: /auto:Bob · kokoro/ })).toBeInTheDocument();
   });
 });

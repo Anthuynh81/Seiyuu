@@ -8,7 +8,8 @@ row's description, led by its known age and gender, and a design line long enoug
 spoken in ``row.takes`` takes. The recommended take becomes a library voice (CLONED qwen3tts,
 tagged with the book). Then the book's assignment is written in one go: designed rows get their
 voice, "same voice as" rows get their target's voice, the narrator gets its designed voice (or
-the protagonist's, when it shares one), and "keep current voice" rows keep what they had.
+the protagonist's, when it shares one), and "keep current voice" rows keep what they had. A row
+the user cast by hand is a "keep current voice" row (``cast_plan.mark_hand_picks``).
 
 Resumable: the plan is saved after every row with its design id and voice id, a row whose voice
 already exists is skipped, and a design interrupted mid-takes resumes with only the missing takes.
@@ -16,18 +17,25 @@ The VoiceDesign checkpoint stays resident across rows and is freed once at the e
 
 ``keep_other_take`` swaps a row to another of its designed takes later (CPU only): it keeps
 that take as a new voice and re-points the row, its "same voice as" followers and, when it
-shares the voice, the narrator.
+shares the voice, the narrator. Nobody else's voice changes.
 """
 
 from collections.abc import Callable
 from typing import Any
 
 from seiyuu.normalize import normalize_text
-from seiyuu.services.assignment import draft_assignment, load_existing_assignment, save_assignment
+from seiyuu.services.assignment import (
+    CAST_LOCK,
+    draft_assignment,
+    load_existing_assignment,
+    save_assignment,
+)
 from seiyuu.services.cast_plan import (
+    NARRATOR_ROW,
     CastPlan,
     PlanRow,
     load_plan,
+    mark_hand_picks,
     save_plan,
     save_run_plan,
 )
@@ -159,25 +167,34 @@ def _design_row(
 
 
 def write_assignment(
-    plan: CastPlan, base: VoiceAssignment, library: VoiceLibrary
+    plan: CastPlan,
+    base: VoiceAssignment,
+    library: VoiceLibrary,
+    *,
+    only: set[str] | None = None,
 ) -> VoiceAssignment:
-    """The book's assignment after designing: see the module docstring."""
+    """The book's assignment after designing: see the module docstring. ``only`` limits the
+    change to some rows (character ids, NARRATOR_ROW for the narrator)."""
     rows = {r.character_id: r for r in plan.rows}
     assignments = dict(base.assignments)
 
     def voice_of(row: PlanRow) -> str | None:
         target = rows.get(row.same_as) if row.same_as else row
-        vid = target.voice_id if target is not None else None
+        if target is None:
+            return None
+        # sharing with a character that keeps its own voice means that voice, not its design
+        kept = row.same_as and target.keep_current
+        vid = base.assignments.get(target.character_id) if kept else target.voice_id
         return vid if vid and library.meta_path(vid).is_file() else None
 
     for row in plan.rows:
-        if row.keep_current:
+        if row.keep_current or (only is not None and row.character_id not in only):
             continue
         vid = voice_of(row)
         if vid:
             assignments[row.character_id] = vid
     narrator_vid = base.narrator_voice_id
-    if not plan.narrator.keep_current:
+    if not plan.narrator.keep_current and (only is None or NARRATOR_ROW in only):
         narrator_vid = voice_of(plan.narrator) or narrator_vid
     return base.model_copy(update={"assignments": assignments, "narrator_voice_id": narrator_vid})
 
@@ -201,9 +218,24 @@ def run_design_cast(
     replaced voices stay in the library; only the book's casting moves."""
     from seiyuu.services.attribution import load_report
 
-    plan = load_plan(cfg.output_dir, book_id)
+    plan = load_plan(cfg.output_dir, book_id, VoiceLibrary(cfg.voices_dir))
     if plan is None:
         raise ServiceError(f"no cast plan for {book_id!r}; describe the cast first")
+    cast_before = load_existing_assignment(cfg.output_dir, book_id)
+    plan.picks_marked = True  # load_plan marked any saved cast; save_progress marks the rest
+    all_rows = [plan.narrator, *plan.rows]
+    kept_before = {r.character_id: r.keep_current for r in all_rows}
+
+    def save_progress() -> None:
+        # a voice picked by hand while this runs is kept too, also when the run is cancelled
+        with CAST_LOCK:
+            now = load_existing_assignment(cfg.output_dir, book_id)
+            for r in all_rows:  # marked afresh each time: a pick may have been taken back
+                r.keep_current = kept_before[r.character_id]
+            if now is not None:
+                mark_hand_picks(plan, now, before=cast_before)
+            save_run_plan(cfg.output_dir, plan)
+
     library = VoiceLibrary(cfg.voices_dir)
     keep_engine = default_clone_engine(cfg)  # Breeze where it is set up, else Qwen
     # Rows to design AGAIN: those whose voice another designer made. Nothing is unlinked here:
@@ -244,21 +276,23 @@ def run_design_cast(
                 check_cancel=check_cancel,
                 keep_engine=keep_engine,
             )
-            save_run_plan(cfg.output_dir, plan)  # resume point: this row is done
+            save_progress()  # resume point: this row is done
     finally:
-        save_run_plan(cfg.output_dir, plan)  # keep a half-designed row's design id too
+        save_progress()  # keep a half-designed row's design id too
         if todo:
             gpu.free_all()  # VoiceDesign was held across rows; nothing renders with it
 
-    base = load_existing_assignment(cfg.output_dir, book_id)
-    if base is None:
-        # nothing saved yet: "keep current voice" means the quick Kokoro draft
-        report, _warnings = load_report(cfg.books_dir / book_id)
-        base = draft_assignment(
-            report, library, default_preset=cfg.kokoro_default_voice, strategy="smart"
-        )
-    assignment = write_assignment(plan, base, library)
-    save_assignment(assignment, cfg.output_dir)
+    with CAST_LOCK:  # a voice picked since the last row is marked here, or saved after this
+        save_progress()
+        base = load_existing_assignment(cfg.output_dir, book_id)
+        if base is None:
+            # nothing saved yet: "keep current voice" means the quick Kokoro draft
+            report, _warnings = load_report(cfg.books_dir / book_id)
+            base = draft_assignment(
+                report, library, default_preset=cfg.kokoro_default_voice, strategy="smart"
+            )
+        assignment = write_assignment(plan, base, library)
+        save_assignment(assignment, cfg.output_dir)
     progress(f"cast {sum(1 for r in plan.rows if not r.keep_current)} characters")
     return plan, assignment
 
@@ -267,9 +301,7 @@ def keep_other_take(
     cfg, book_id: str, character_id: str, take: int
 ) -> tuple[CastPlan, VoiceAssignment]:
     """Swap one designed row to another of its takes (no GPU) and re-point who uses it."""
-    from seiyuu.services.cast_plan import NARRATOR_ROW
-
-    plan = load_plan(cfg.output_dir, book_id)
+    plan = load_plan(cfg.output_dir, book_id, VoiceLibrary(cfg.voices_dir))
     if plan is None:
         raise ServiceError(f"no cast plan for {book_id!r}")
     row = (
@@ -295,10 +327,12 @@ def keep_other_take(
             engine=default_clone_engine(cfg),
         )
         row.voice_id = meta.voice_id
+    row.keep_current = False  # choosing a take is asking for the designed voice
     save_plan(cfg.output_dir, plan)
     base = load_existing_assignment(cfg.output_dir, book_id)
     if base is None:
         raise ServiceError(f"{book_id!r} has no saved cast yet; design the cast first")
-    assignment = write_assignment(plan, base, library)
+    users = {r.character_id for r in [plan.narrator, *plan.rows] if r.same_as == character_id}
+    assignment = write_assignment(plan, base, library, only={character_id, *users})
     save_assignment(assignment, cfg.output_dir)
     return plan, assignment

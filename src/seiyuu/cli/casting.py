@@ -124,6 +124,7 @@ def assign(
         merge_existing_cast,
         save_assignment,
     )
+    from seiyuu.services.cast_plan import note_saved_cast
     from seiyuu.services.llm_advisory import resolve_advisory, run_cast_hints
     from seiyuu.settings import get_settings
     from seiyuu.voices import AssignmentStage, VoiceLibrary
@@ -199,7 +200,12 @@ def assign(
     for warning in edit_warnings:
         click.echo(f"edit overlay: {warning}")
 
+    try:
+        cast_before = load_existing_assignment(out_dir, report.book_id)  # also with --reset
+    except (OSError, ValueError):
+        cast_before = None  # damaged; --reset is how it gets repaired
     path = save_assignment(assignment, out_dir)
+    note_saved_cast(out_dir, cast_before, assignment, lib)
 
     click.echo(f"stage: {assignment.stage.value}  narrator: {assignment.narrator_voice_id}")
     for char in report.registry.characters:
