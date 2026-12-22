@@ -388,6 +388,19 @@ UI's own files and any future WebSocket. Requests from this PC don't. Requests f
 site are refused either way (`api/origin.py`). Keep the API docs at `/docs` local: they don't
 answer on the public hostname.
 
+### For other apps on this PC
+
+Two routes let another local app (the Local AI Sandbox reads its chat replies aloud through
+them) use the voice library without touching it:
+
+- `POST /api/voices/{voice_id}/speak` with `{"text": "..."}` (up to 500 characters) returns
+  the WAV. It is an audition in all but its output: the same consent check, refusals, paid
+  confirmation and GPU discipline, the same code. Nothing is kept: the voice's audition sample
+  is left as it was.
+- `POST /api/system/free-gpu` unloads the resident model now instead of lazily, so the other
+  app gets the card. It is refused with `409 gpu_busy` while a GPU job is queued or running or
+  an audition is synthesizing; it never interrupts Seiyuu's own work.
+
 The UI has seven screens: **Library** (books, status, estimates), **Listen** (real-audio
 read-along with a word-karaoke highlight and chapter auto-advance), **Character Review**
 (reassign / rename / merge the cast, casting, spoiler-safe), **Pronunciation** (the per-book
