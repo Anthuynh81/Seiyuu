@@ -418,8 +418,9 @@ def cast_one(
     guard_render_active(store, book_id)
     narrator = body.character_id == NARRATOR_ROW
     if not narrator and body.character_id not in {c.id for c in report.registry.characters}:
+        # its own code: merged away or found again under another id, so trying again can't help
         raise ApiError(
-            422, "invalid", f"unknown character in this attribution: {body.character_id}"
+            422, "unknown_character", f"unknown character in this attribution: {body.character_id}"
         )
 
     with _voices_mutex(request):  # as the PUT: the voice can't be deleted before the write

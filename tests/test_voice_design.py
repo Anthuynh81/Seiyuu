@@ -30,6 +30,7 @@ from seiyuu.services.voice_design import (
     keep_take,
     load_record,
     run_design,
+    save_record,
     start_design,
     take_path,
     take_seed,
@@ -562,21 +563,18 @@ def test_api_resume_refuses_while_a_job_is_live(client, monkeypatch):
     _live_job(client, design_id)
     url = f"/api/designs/{design_id}/resume"
     assert _refused(client.post(url)) == (409, "conflict")
-    # two requests at once: the second finds the job only when it tries to queue its own
+    # two requests at once: looked up under the mutex a job is queued under, so there is no gap
     from seiyuu.api.routes import design as route
 
-    monkeypatch.setattr(route, "_live_jobs", _once_empty(route._live_jobs))
-    assert _refused(client.post(url)) == (409, "conflict")
+    held = []
+    real = route._live_jobs
 
+    def watched(*args):
+        held.append(client.app.state.enqueue_mutex.locked())
+        return real(*args)
 
-def _once_empty(real):
-    calls = []
-
-    def live(*args):
-        calls.append(args)
-        return {} if len(calls) == 1 else real(*args)
-
-    return live
+    monkeypatch.setattr(route, "_live_jobs", watched)
+    assert _refused(client.post(url)) == (409, "conflict") and held == [True]
 
 
 def test_api_discard_an_unfinished_design(client):
@@ -634,3 +632,72 @@ def test_a_take_kept_while_later_ones_are_made_stays_kept(tmp_path):
     assert load_record(directory).kept == {1: kept[0]}
     assert returned.kept == {1: kept[0]}
     assert [t.take for t in load_record(directory).takes] == [1, 2, 3]
+
+
+def test_a_take_made_while_another_is_being_kept_is_not_lost(tmp_path):
+    _record, directory = _start(tmp_path / "data")
+    run_design(directory, engine=Designer(), validator=Checker(), gpu=Gpu())
+    full = load_record(directory)
+    save_record(directory, full.model_copy(update={"takes": full.takes[:1]}))
+
+    class SlowLibrary(VoiceLibrary):
+        def save(self, meta):
+            save_record(directory, full)  # the job finishes takes 2 and 3 meanwhile
+            return super().save(meta)
+
+    meta = keep_take(directory, 1, library=SlowLibrary(tmp_path / "voices"))
+    after = load_record(directory)
+    assert [t.take for t in after.takes] == [1, 2, 3] and after.kept == {1: meta.voice_id}
+
+
+def test_an_existing_record_is_only_saved_under_its_lock(tmp_path, monkeypatch):
+    from seiyuu.services import voice_design as service
+
+    _record, directory = _start(tmp_path / "data")
+    held = []
+    real = service.save_record
+
+    def watched(*args):
+        held.append(service._RECORD_LOCK.locked())
+        real(*args)
+
+    monkeypatch.setattr(service, "save_record", watched)
+    run_design(directory, engine=Designer(), validator=Checker(), gpu=Gpu())
+    keep_take(directory, 1, library=VoiceLibrary(tmp_path / "voices"))
+    assert held == [True] * 4
+
+
+def test_api_a_design_discarded_just_before_a_resume_is_queued_stays_gone(client, monkeypatch):
+    from seiyuu.api.routes import design as route
+
+    design_id, _directory = _made(client, takes=0)
+    real = route.enqueue_job
+
+    def after_a_discard(**kw):
+        assert client.delete(f"/api/designs/{design_id}").status_code == 204
+        return real(**kw)
+
+    monkeypatch.setattr(route, "enqueue_job", after_a_discard)
+    assert _refused(client.post(f"/api/designs/{design_id}/resume")) == (404, "not_found")
+    assert client.app.state.store.list_jobs(book_id=f"design:{design_id}") == []
+
+
+def test_api_a_discard_holds_both_locks_and_beats_a_file_in_use(client, monkeypatch):
+    from seiyuu.api.routes import design as route
+
+    design_id, directory = _made(client)
+    held = []
+    real = route.discard_design
+
+    def watched(target):
+        state = client.app.state
+        held.append((state.enqueue_mutex.locked(), state.voices_mutex.locked()))
+        real(target)
+
+    monkeypatch.setattr(route, "discard_design", watched)
+    monkeypatch.setattr("seiyuu.services.voice_design.shutil.rmtree", lambda *_a, **_k: None)
+    assert client.delete(f"/api/designs/{design_id}").status_code == 204
+    assert held == [(True, True)]
+    assert (directory / "take1.wav").is_file()  # a player still had it open
+    assert client.get(f"/api/designs/{design_id}").status_code == 404
+    assert _listed(client) == []

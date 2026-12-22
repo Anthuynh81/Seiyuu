@@ -20,7 +20,11 @@ import os
 import re
 import secrets
 import shutil
+import threading
 import time
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from seiyuu.services.clone_transcript import TRANSCRIPT_NAME, bind_transcript
@@ -31,6 +35,9 @@ from seiyuu.voices.library import DRAFTS_DIR, sha256_file
 DRAFT_ID_RE = re.compile(r"[0-9a-f]{12}")
 DRAFT_MAX_AGE_SECONDS = 24 * 3600
 AUDITION_NAME = "audition.wav"
+
+# Drafts a sample is being made of right now. Changed only under the voices mutex.
+_being_spoken: Counter[Path] = Counter()
 
 
 class DraftNotFound(ServiceError):
@@ -49,6 +56,29 @@ def draft_voice_id(voices_dir: Path, draft_id: str) -> str:
     if not draft_library(voices_dir).meta_path(voice_id).is_file():
         raise DraftNotFound(f"no clone draft {draft_id!r}; it was saved, discarded or expired")
     return voice_id
+
+
+@contextmanager
+def being_spoken(voices_dir: Path, draft_id: str, mutex: threading.Lock) -> Iterator[str]:
+    """Keep a draft's files on disk while a sample is made of it; yields its voice id.
+
+    Loading the engine takes about a minute, and the draft can be saved or discarded meanwhile.
+    It is then gone at once for everyone else, but a worker that found its clip missing would
+    count as broken and be restarted, loading the whole model again for nothing. So the files
+    go when the sample is done."""
+    with mutex:
+        voice_id = draft_voice_id(voices_dir, draft_id)
+        directory = draft_library(voices_dir).dir_for(voice_id)
+        _being_spoken[directory] += 1
+    try:
+        yield voice_id
+    finally:
+        with mutex:
+            _being_spoken[directory] -= 1
+            if _being_spoken[directory] == 0:
+                del _being_spoken[directory]
+                if not (directory / "meta.json").is_file():
+                    _remove(directory)
 
 
 def publish_reference(clip: Path, reference: Path, *, attested: str | None = None) -> str:
@@ -149,7 +179,8 @@ def discard_draft(voices_dir: Path, draft_id: str) -> None:
 
 
 def purge_old_drafts(voices_dir: Path, *, now: float | None = None) -> None:
-    """Delete the drafts nobody came back to. Best effort: it never raises."""
+    """Delete the drafts nobody came back to, and at once what is left of those already let go
+    (a file of theirs was in use when they were removed). Best effort: it never raises."""
     cutoff = (time.time() if now is None else now) - DRAFT_MAX_AGE_SECONDS
     try:
         entries = list((Path(voices_dir) / DRAFTS_DIR).iterdir())
@@ -160,8 +191,7 @@ def purge_old_drafts(voices_dir: Path, *, now: float | None = None) -> None:
             continue
         try:
             meta = directory / "meta.json"
-            # no meta: what is left of a draft whose files were in use when it was removed
-            if (meta if meta.is_file() else directory).stat().st_mtime < cutoff:
+            if not meta.is_file() or meta.stat().st_mtime < cutoff:
                 _remove(directory)
         except OSError:
             continue
@@ -172,4 +202,5 @@ def _remove(directory: Path) -> None:
         (directory / "meta.json").unlink(missing_ok=True)
     except OSError:  # held open for a moment: the rest still goes, the purge comes back for it
         pass
-    shutil.rmtree(directory, ignore_errors=True)
+    if directory not in _being_spoken:  # else :func:`being_spoken` finishes the job
+        shutil.rmtree(directory, ignore_errors=True)

@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from seiyuu.api.main import create_app
-from seiyuu.repository import JobKind
+from seiyuu.repository import JobKind, JobState
 from seiyuu.services import ServiceError
 from seiyuu.services.clone_draft import create_draft, purge_old_drafts, save_draft
 from seiyuu.voices import VoiceLibrary, VoiceLibraryError
@@ -358,3 +358,123 @@ def test_a_server_start_clears_old_drafts_and_leaves_recent_ones(tmp_path):
         os.utime(root / draft_id / "meta.json", (made, made))
     with TestClient(create_app(settings=make_settings(tmp_path))):
         assert [d.name for d in root.iterdir()] == ["ba9876543210"]
+
+
+# -- promises other code leans on ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ending", ["save", "discard"])
+def test_letting_go_while_the_engine_loads_never_restarts_it(client, ending):
+    """The first sample waits about a minute for the model. A clip gone when the worker opens it
+    would count as a broken worker: killed, and the whole model loaded again for nothing."""
+    draft_id = _draft(client)
+    clip = client.voices / "_drafts" / draft_id / "reference.wav"
+    ended = []
+
+    def worker(message):
+        if message["cmd"] == "load" and not ended:
+            if ending == "save":
+                ended.append(client.post(f"{DRAFTS}/{draft_id}/save", json={}).status_code)
+            else:
+                ended.append(client.delete(f"{DRAFTS}/{draft_id}").status_code)
+            # gone for everyone at once, though the clip is still being used
+            assert client.post(f"{DRAFTS}/{draft_id}/save", json={}).status_code == 404
+            purge_old_drafts(client.voices)
+        if message["cmd"] == "synthesize" and not clip.is_file():
+            return {"ok": False, "error": "FileNotFoundError"}
+        return _happy(message)
+
+    client.transport._behavior = worker
+    resp = client.post(f"{DRAFTS}/{draft_id}/sample", json={"text": "Hi."})
+    assert ended == [201 if ending == "save" else 204]
+    assert _error(resp) == (404, "not_found")
+    assert [m["cmd"] for m in client.transport.requests] == ["load", "synthesize"]
+    assert not client.transport.closed  # still warm for the next sample
+    assert not clip.parent.exists()  # and the clip did not outlive the sample
+    assert len(_listed(client)) == (1 if ending == "save" else 0)
+
+
+def test_a_refused_sample_leaves_the_draft_alone(client):
+    draft_id = _draft(client)
+    job = client.app.state.store.create("bk", JobKind.ATTRIBUTE)
+    url = f"{DRAFTS}/{draft_id}/sample"
+    assert _error(client.post(url, json={"text": "Hi."})) == (409, "gpu_busy")
+    client.app.state.store.finish(job.job_id, JobState.CANCELED)
+    assert client.post(url, json={"text": "Hi."}).status_code == 200
+
+
+def test_old_drafts_also_go_on_a_visit_and_on_a_refused_clip(client):
+    day_ago = time.time() - 24 * 3600 - 60
+    root = client.voices / "_drafts"
+    old = _draft(client)
+    os.utime(root / old / "meta.json", (day_ago, day_ago))
+    client.app.state.aligner = _FakeAligner("Plenty of words.", seconds=42.0)
+    assert _post(client).status_code == 422
+    assert list(root.iterdir()) == []
+    client.app.state.aligner = _FakeAligner(WORDS)
+    old, recent = _draft(client), _draft(client)
+    os.utime(root / old / "meta.json", (day_ago, day_ago))
+    assert _listed(client) == []
+    assert [d.name for d in root.iterdir()] == [recent]
+
+
+def test_consent_is_bound_to_the_copy_that_is_served(client, monkeypatch):
+    """A copy that went wrong must never sit under a consent record made for something else."""
+    import shutil
+
+    draft_id = _draft(client)
+    real = shutil.copyfile
+
+    def damaged(src, dst, **kw):
+        real(src, dst, **kw)
+        with open(dst, "ab") as f:
+            f.write(b"!")
+        return dst
+
+    monkeypatch.setattr("seiyuu.services.clone_draft.shutil.copyfile", damaged)
+    refused = client.post(f"{DRAFTS}/{draft_id}/save", json={})
+    assert _error(refused) == (409, "consent_invalid") and _listed(client) == []
+    other = _draft(client)
+    clip = client.voices / "_drafts" / other / "reference.wav"
+    assert clip.read_bytes().endswith(b"!")
+    assert _meta(client, other)["consent"]["reference_sha256"] == sha256_file(clip)
+
+
+def test_a_draft_whose_files_are_in_use_is_gone_all_the_same(client, monkeypatch):
+    draft_id = _draft(client)
+    left = client.voices / "_drafts" / draft_id
+    with monkeypatch.context() as m:  # Windows: a file open elsewhere can't be deleted
+        m.setattr("seiyuu.services.clone_draft.shutil.rmtree", lambda *_a, **_k: None)
+        assert client.delete(f"{DRAFTS}/{draft_id}").status_code == 204
+        assert (left / "reference.wav").is_file()
+        assert client.post(f"{DRAFTS}/{draft_id}/save", json={}).status_code == 404
+        assert client.post(f"{DRAFTS}/{draft_id}/sample", json={"text": "Hi."}).status_code == 404
+    assert _listed(client) == []
+    assert not left.exists()  # the next visit finished the job, however recent
+
+
+def test_drafts_change_only_under_the_voices_mutex(client, monkeypatch):
+    from seiyuu.api.routes import voices as route
+    from seiyuu.engines.audio import AudioFile
+
+    held = {}
+
+    def watch(owner, name):
+        real = getattr(owner, name)
+
+        def watched(*args, **kw):
+            held[name] = client.app.state.voices_mutex.locked()
+            return real(*args, **kw)
+
+        monkeypatch.setattr(owner, name, watched)
+
+    for name in ("create_draft", "purge_old_drafts", "save_draft", "discard_draft"):
+        watch(route, name)
+    watch(AudioFile, "save")
+    first, second = _draft(client), _draft(client)
+    assert client.post(f"{DRAFTS}/{first}/sample", json={"text": "Hi."}).status_code == 200
+    assert client.post(f"{DRAFTS}/{first}/save", json={}).status_code == 201
+    assert client.delete(f"{DRAFTS}/{second}").status_code == 204
+    assert held == dict.fromkeys(
+        ("create_draft", "purge_old_drafts", "save", "save_draft", "discard_draft"), True
+    )

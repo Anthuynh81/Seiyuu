@@ -194,23 +194,24 @@ def resume_design(
     runner: RunnerDep,
 ) -> DesignStartedOut:
     """Queue the job again for the takes a cancelled or failed run did not make."""
+
+    def can_resume() -> None:
+        # under the enqueue mutex, which a discard holds too: it can't vanish before it is queued
+        record = _record_or_error(_dir_or_404(cfg, design_id))
+        _refuse_while_made(store, design_id)
+        if not is_incomplete(record):
+            raise ApiError(409, "conflict", f"design {design_id!r} has all its takes")
+
+    job = enqueue_job(
+        store=store,
+        runner=runner,
+        mutex=request.app.state.enqueue_mutex,
+        book_id=_subject(design_id),
+        kind=JobKind.DESIGN,
+        params={"design_id": design_id},
+        precheck=can_resume,
+    )
     record = _record_or_error(_dir_or_404(cfg, design_id))
-    _refuse_while_made(store, design_id)
-    if not is_incomplete(record):
-        raise ApiError(409, "conflict", f"design {design_id!r} has all its takes")
-    try:
-        job = enqueue_job(
-            store=store,
-            runner=runner,
-            mutex=request.app.state.enqueue_mutex,
-            book_id=_subject(design_id),
-            kind=JobKind.DESIGN,
-            params={"design_id": design_id},
-        )
-    except ApiError as exc:
-        if exc.code == "duplicate_job":  # another request queued it since the check above
-            _refuse_while_made(store, design_id)
-        raise
     response.headers["Location"] = f"/api/designs/{design_id}"
     return DesignStartedOut(design=_design_out(record, job), job=JobOut.from_job(job))
 

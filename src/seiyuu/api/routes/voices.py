@@ -60,6 +60,7 @@ from seiyuu.services import ServiceError, delete_voice, voice_references
 from seiyuu.services.clone_draft import (
     AUDITION_NAME,
     DraftNotFound,
+    being_spoken,
     create_draft,
     discard_draft,
     draft_library,
@@ -92,6 +93,7 @@ from seiyuu.voices import (
     render_voice_args,
 )
 from seiyuu.voices.cloud import REGISTRY_NAME
+from seiyuu.voices.library import DRAFTS_DIR
 
 router = APIRouter(tags=["voices"])
 
@@ -175,7 +177,11 @@ def _drop_cloud_handle(cfg, voice_id: str) -> None:
 
 
 @router.get("/voices", response_model=VoiceListOut)
-def list_voices(cfg: SettingsDep) -> VoiceListOut:
+def list_voices(request: Request, cfg: SettingsDep) -> VoiceListOut:
+    if (cfg.voices_dir / DRAFTS_DIR).is_dir():
+        # a server can run for weeks: a clip nobody came back to goes on an ordinary visit too
+        with request.app.state.voices_mutex:
+            purge_old_drafts(cfg.voices_dir)
     library = VoiceLibrary(cfg.voices_dir)
     voices: list[VoiceOut] = []
     unreadable: list[UnreadableVoice] = []
@@ -951,10 +957,11 @@ def create_clone_draft(
     if not name:
         raise ApiError(422, "invalid", "name must not be blank")
     engine = default_clone_engine(cfg)  # Breeze where it is set up, else Qwen
+    with request.app.state.voices_mutex:
+        purge_old_drafts(cfg.voices_dir)  # before the clip can be refused
     with _staged_clip(cfg, file) as staged:
         chosen = _transcript_for(request, staged, transcript, engine)
         with request.app.state.voices_mutex:
-            purge_old_drafts(cfg.voices_dir)
             draft_id, _meta = create_draft(
                 cfg.voices_dir,
                 staged,
@@ -983,18 +990,26 @@ def sample_clone_draft(
     gate: GateDep,
     broker: BrokerDep,
 ) -> AuditionOut:
-    voice_id = _draft_or_404(cfg, draft_id)
+    _draft_or_404(cfg, draft_id)
     library = draft_library(cfg.voices_dir)
-    with _synthesize_voice(
-        library, voice_id, body.text, body.confirm_paid, request, cfg, registry, store, gate, broker
-    ) as (meta, audio, cost):
-        _publish_audition(request, library, meta, audio)
-        return AuditionOut(
-            voice_id=draft_id,
-            duration_seconds=round(audio.duration_seconds, 3),
-            cost_usd=cost,
-            audition_url=f"/api/voices/clone/drafts/{draft_id}/sample.wav",
-        )
+    mutex = request.app.state.voices_mutex
+    try:
+        with (
+            being_spoken(cfg.voices_dir, draft_id, mutex) as voice_id,
+            _synthesize_voice(
+                library, voice_id, body.text, body.confirm_paid,
+                request, cfg, registry, store, gate, broker,
+            ) as (meta, audio, cost),
+        ):  # fmt: skip
+            _publish_audition(request, library, meta, audio)
+    except DraftNotFound as exc:  # let go between the check and the claim
+        raise ApiError(404, "not_found", str(exc)) from exc
+    return AuditionOut(
+        voice_id=draft_id,
+        duration_seconds=round(audio.duration_seconds, 3),
+        cost_usd=cost,
+        audition_url=f"/api/voices/clone/drafts/{draft_id}/sample.wav",
+    )
 
 
 @router.get("/voices/clone/drafts/{draft_id}/sample.wav")

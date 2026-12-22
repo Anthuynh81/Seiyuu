@@ -6,6 +6,7 @@ itself does not dedupe; single-process deployment is what makes this sound.
 """
 
 import threading
+from collections.abc import Callable
 
 from seiyuu.api.errors import ApiError
 from seiyuu.api.schemas import JobOut
@@ -21,11 +22,15 @@ def enqueue_job(
     book_id: str,
     kind: JobKind,
     params: dict | None = None,
+    precheck: Callable[[], None] | None = None,
 ) -> Job:
     """Dedupe per (book_id, kind) against live rows, then enqueue. Raises ApiError
     409 ``duplicate_job`` (detail = the full existing Job, so the UI links straight to
-    it) or 503 ``not_ready`` when the runner isn't accepting work."""
+    it) or 503 ``not_ready`` when the runner isn't accepting work. ``precheck`` runs first, under
+    the same mutex: it raises when what the job is about is no longer there to work on."""
     with mutex:
+        if precheck is not None:
+            precheck()
         live = store.list_jobs(book_id=book_id, states=[JobState.QUEUED, JobState.RUNNING])
         existing = next((j for j in live if j.kind is kind), None)
         if existing is not None:

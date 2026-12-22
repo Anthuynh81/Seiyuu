@@ -776,7 +776,7 @@ def test_api_cast_one_refusals(cast_client):
     (cfg.books_dir / "raw").mkdir()
     (cfg.books_dir / "raw" / "normalized.json").write_text("{}", encoding="utf-8")
     assert _refused(cast(book="raw")) == (404, "not_found")  # not attributed
-    assert _refused(cast(character_id="nobody")) == (422, "invalid")
+    assert _refused(cast(character_id="nobody")) == (422, "unknown_character")
     assert _refused(cast(voice_id="nobody")) == (422, "invalid")
     assert _refused(cast(voice_id="../voices/my_pick")) == (422, "invalid")
     assert cast(voice_id="").status_code == 422
@@ -831,3 +831,40 @@ def test_api_cast_made_designs_are_never_listed(cast_client):
     save_record(directory, record.model_copy(update={"kept": {}}))  # as a cancelled run leaves it
     assert client.get("/api/designs").json() == {"designs": []}
     assert _refused(client.delete(f"/api/designs/{made}")) == (409, "conflict")
+
+
+def test_api_cast_one_saves_under_both_locks(cast_client, monkeypatch):
+    import threading
+
+    from seiyuu.api.routes import review as route
+
+    held = []
+    real = route.save_assignment
+
+    def watched(*args):
+        # CAST_LOCK lets its own thread in again, so another thread has to be the one to ask
+        free = []
+
+        def ask():
+            free.append(route.CAST_LOCK.acquire(blocking=False))
+            if free[0]:
+                route.CAST_LOCK.release()
+
+        asks = threading.Thread(target=ask)
+        asks.start()
+        asks.join()
+        held.append((cast_client.app.state.voices_mutex.locked(), free == [False]))
+        return real(*args)
+
+    monkeypatch.setattr(route, "save_assignment", watched)
+    resp = cast_client.post(CAST_ONE, json={"character_id": "kim", "voice_id": "my_pick"})
+    assert resp.status_code == 200 and held == [(True, True)]
+
+
+def test_api_casting_the_quick_draft_voice_by_hand_is_a_pick(cast_client):
+    client, cfg = cast_client, cast_client.cfg
+    library = VoiceLibrary(cfg.voices_dir)
+    auto = library.load("my_pick").model_copy(update={"voice_id": "kim_auto"})
+    library.save(auto)
+    resp = client.post(CAST_ONE, json={"character_id": "kim", "voice_id": "kim_auto"})
+    assert resp.status_code == 200 and _kept(cfg) == {"kim"}
