@@ -17,7 +17,7 @@ import type {
 import { usePlayer } from "../app/usePlayer";
 import { makeBook, makeDesign, makeJob } from "../test/fixtures";
 import type { MockApi } from "../test/utils";
-import { errorResponse, jsonResponse, mockApi, renderWithProviders } from "../test/utils";
+import { errorResponse, jsonResponse, mockApi, renderWithProviders, waitOutDoubleClick } from "../test/utils";
 import { Review } from "./Review";
 
 /* ------------------------------------------------------------------ fixtures */
@@ -2840,7 +2840,9 @@ describe("Review: new voice for a character", () => {
   const makeAndKeep = async (user: User) => {
     await user.type(await screen.findByLabelText("describe the voice"), "Dark and slow");
     await user.click(screen.getByRole("button", { name: "make 3 takes" }));
-    await user.click(within(await screen.findByRole("listitem", { name: "take 1" })).getByRole("button", { name: "keep this one" }));
+    await screen.findByRole("listitem", { name: "take 1" });
+    await waitOutDoubleClick();
+    await user.click(within(screen.getByRole("listitem", { name: "take 1" })).getByRole("button", { name: "keep this one" }));
   };
 
   it("keeps and casts it, over an unsaved pick, leaving every other unsaved change alone", async () => {

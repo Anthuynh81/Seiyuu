@@ -27,7 +27,7 @@ export function CloneListen({ draft }: { draft: CloneDraftOut }) {
       {draft.transcript && <p className="mono mt-1 text-[12px] text-ink-3">“{draft.transcript}”</p>}
       {flow.phase === "making" && (
         <p role="status" className="mt-3 text-ink-2">
-          making a sample to listen to… the first one takes about a minute
+          making a sample to listen to… the first one can take a few minutes
         </p>
       )}
       <div className="mt-3">

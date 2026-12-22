@@ -404,7 +404,7 @@ export function NewVoiceDialog({
               placeholder="leave blank for a neutral line; a line in the character's style helps"
             />
             <div className="tag mt-2 normal-case tracking-[0.02em] text-ink-3">
-              uses the graphics card: about a minute to load, then a few seconds per take
+              uses the graphics card: up to a few minutes to load, then a few seconds per take
             </div>
             <PlainError className="mt-3" error={start.error} title="couldn't start" />
           </fieldset>
