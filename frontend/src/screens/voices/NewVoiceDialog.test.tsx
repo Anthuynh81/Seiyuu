@@ -73,6 +73,13 @@ const clickNext = async (user: User, name: string) => {
   await click(user, name);
 };
 
+/** A take of a design that has only just appeared, once it can be pressed. */
+const takeRow = async (n: number) => {
+  await screen.findByRole("listitem", { name: `take ${n}` });
+  await waitOutDoubleClick();
+  return screen.getByRole("listitem", { name: `take ${n}` });
+};
+
 async function fillClone(user: User) {
   await user.click(screen.getByRole("tab", { name: "Clone" }));
   await user.upload(screen.getByLabelText("audio file"), new File(["wav"], "alice.wav", { type: "audio/wav" }));
@@ -130,7 +137,7 @@ describe("New voice window: describe", () => {
     server.error("POST", "/api/books/b1/assignment/cast", 409, "render_active", "a render job for 'b1' is running");
     renderWithProviders(<NewVoiceDialog designId={ID} onClose={onClose} />);
 
-    await user.click(within(await screen.findByRole("listitem", { name: "take 1" })).getByRole("button"));
+    await user.click(within(await takeRow(1)).getByRole("button"));
     expect(await screen.findByText(/It isn't Alice's voice yet/)).toHaveTextContent("Saved Old janitor to your voices.");
     expect(screen.getByText(/A recording is running for this book/)).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
@@ -147,7 +154,7 @@ describe("New voice window: describe", () => {
     const server = serve().get(DESIGN, makeDesign({ for_character: ALICE }));
     server.error("POST", "/api/books/b1/assignment/cast", 409, "not_cast", "book 'b1' has no saved cast yet");
     renderWithProviders(<NewVoiceDialog designId={ID} onClose={() => {}} />);
-    await user.click(within(await screen.findByRole("listitem", { name: "take 1" })).getByRole("button"));
+    await user.click(within(await takeRow(1)).getByRole("button"));
     expect(await screen.findByText("The voices haven't been cast for this book yet.")).toBeInTheDocument();
   });
 
@@ -156,7 +163,7 @@ describe("New voice window: describe", () => {
     const onClose = vi.fn();
     const server = serve().get(DESIGN, makeDesign());
     renderWithProviders(<NewVoiceDialog designId={ID} onClose={onClose} />);
-    await user.click(within(await screen.findByRole("listitem", { name: "take 1" })).getByRole("button"));
+    await user.click(within(await takeRow(1)).getByRole("button"));
     expect(await screen.findByText(/Cast it on any character/)).toHaveTextContent("Saved Old janitor.");
     expect(onClose).not.toHaveBeenCalled();
     expect(server.calls.some((c) => c.url.includes("/assignment/cast"))).toBe(false);
@@ -185,7 +192,7 @@ describe("New voice window: describe", () => {
       now = { ...stopped, live_job_id: "job-e" };
       return jsonResponse({ design: now, job: designJob({ job_id: "job-e" }) }, 202);
     });
-    await click(user, "make the missing takes");
+    await clickNext(user, "make the missing takes");
     expect(await screen.findByText(/designing take 2 of 3/)).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "close (keeps going)" })).toBeInTheDocument();
@@ -227,7 +234,7 @@ describe("New voice window: describe", () => {
       .post("/api/designs", { design: next, job: designJob() }, 202)
       .post(`${NEXT}/keep`, makeVoice({ voice_id: "v-new" }), 201);
     renderWithProviders(<NewVoiceDialog designId={ID} onClose={onClose} />);
-    await screen.findByRole("listitem", { name: "take 1" });
+    await takeRow(1);
     await click(user, "back");
     expect(screen.getByRole("dialog", { name: "New voice for Alice" })).toBeInTheDocument();
     expect(screen.getByLabelText("voice name")).toHaveValue("Alice, older");
@@ -235,46 +242,105 @@ describe("New voice window: describe", () => {
 
     await clickNext(user, "make 3 takes");
     expect(server.jsonBodyOf("POST", "/api/designs")).toMatchObject({ for_character: ALICE, description: "Low and tired" });
-    await user.click(within(await screen.findByRole("listitem", { name: "take 1" })).getByRole("button", { name: "keep this one" }));
+    await user.click(within(await takeRow(1)).getByRole("button", { name: "keep this one" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(server.jsonBodyOf("POST", "/assignment/cast")).toEqual({ character_id: "alice", voice_id: "v-new" });
   });
 
-  it("back keeps what was typed, casts a clone on that character too, and forgets them after another design", async () => {
-    const user = userEvent.setup();
+  describe("looking at someone's takes from a window of its own", () => {
     const janitor = makeDesign({ design_id: "111111111111" }); // for nobody
     const alices = makeDesign({ name: "Alice", description: "Low and tired", for_character: ALICE });
-    const server = serve()
-      .get("/api/designs", { designs: [alices, janitor] })
-      .get(DESIGN, alices)
-      .get("/api/designs/111111111111", janitor);
-    renderWithProviders(<NewVoiceDialog onClose={() => {}} />);
-    await user.type(screen.getByLabelText("voice name"), "Mine");
-    await user.type(screen.getByLabelText("describe the voice"), "Bright");
-    const open = async (name: string) =>
-      user.click(within(await screen.findByRole("listitem", { name })).getByRole("button", { name: "open" }));
-    await open("Alice");
-    await screen.findByRole("listitem", { name: "take 1" });
-    await clickNext(user, "back");
-    expect(screen.getByRole("dialog", { name: "New voice for Alice" })).toBeInTheDocument();
-    expect(screen.getByLabelText("voice name")).toHaveValue("Mine");
-    expect(screen.getByLabelText("describe the voice")).toHaveValue("Bright");
+    const setup = () => {
+      const server = serve()
+        .get("/api/designs", { designs: [alices, janitor] })
+        .get(DESIGN, alices)
+        .get("/api/designs/111111111111", janitor)
+        .post("/api/designs", { design: janitor, job: designJob() }, 202);
+      renderWithProviders(<NewVoiceDialog onClose={() => {}} />);
+      return server;
+    };
+    const visit = async (user: User, name: string) => {
+      const row = await screen.findByRole("listitem", { name });
+      await waitOutDoubleClick();
+      await user.click(within(row).getByRole("button", { name: "open" }));
+      await takeRow(1);
+      await clickNext(user, "back");
+      await waitOutDoubleClick();
+    };
 
-    await open("Old janitor");
-    await screen.findByRole("listitem", { name: "take 1" });
-    await clickNext(user, "back");
-    expect(screen.getByRole("dialog", { name: "New voice" })).toBeInTheDocument();
+    it("never puts what was already typed on their character", async () => {
+      const user = userEvent.setup();
+      const server = setup();
+      await user.type(screen.getByLabelText("voice name"), "Mine");
+      await user.type(screen.getByLabelText("describe the voice"), "Bright");
+      await visit(user, "Alice");
+      expect(screen.getByRole("dialog", { name: "New voice" })).toBeInTheDocument();
+      expect(screen.getByLabelText("voice name")).toHaveValue("Mine");
+      expect(screen.getByLabelText("describe the voice")).toHaveValue("Bright");
+      await click(user, "make 3 takes");
+      await waitFor(() => expect(count(server, "POST", "/api/designs")).toBe(1));
+      expect(server.jsonBodyOf("POST", "/api/designs")).not.toHaveProperty("for_character");
+    }, 15000);
 
-    await open("Alice");
-    await screen.findByRole("listitem", { name: "take 1" });
-    await clickNext(user, "back");
-    await fillClone(user);
-    await clickNext(user, "clone and hear it");
-    await clickNext(user, "save voice");
-    await waitFor(() =>
-      expect(server.jsonBodyOf("POST", "/assignment/cast")).toEqual({ character_id: "alice", voice_id: "v-new" }),
-    );
-  }, 15000);
+    it("nor a clip that was already chosen", async () => {
+      const user = userEvent.setup();
+      const server = setup();
+      await user.type(screen.getByLabelText("voice name"), "My uncle");
+      await fillClone(user);
+      await user.click(screen.getByRole("tab", { name: "Describe" }));
+      await visit(user, "Alice");
+      await user.click(screen.getByRole("tab", { name: "Clone" }));
+      await click(user, "clone and hear it");
+      await clickNext(user, "save voice");
+      expect(await screen.findByText(/Cast it on any character/)).toBeInTheDocument();
+      expect(server.calls.some((c) => c.url.includes("/assignment/cast"))).toBe(false);
+    }, 15000);
+
+    it("from an untouched window keeps the character, says so, and can let them go", async () => {
+      const user = userEvent.setup();
+      const server = setup();
+      await visit(user, "Alice");
+      expect(screen.getByRole("dialog", { name: "New voice for Alice" })).toBeInTheDocument();
+      expect(screen.getByText(/It will be Alice's voice/)).toBeInTheDocument();
+      await click(user, "not for Alice");
+      expect(screen.getByRole("dialog", { name: "New voice" })).toBeInTheDocument();
+      expect(screen.getByLabelText("describe the voice")).toHaveValue("Low and tired");
+      await click(user, "make 3 takes");
+      await waitFor(() => expect(count(server, "POST", "/api/designs")).toBe(1));
+      expect(server.jsonBodyOf("POST", "/api/designs")).not.toHaveProperty("for_character");
+    }, 15000);
+
+    it("casts a clone made next on that character, and forgets them after a voice for nobody", async () => {
+      const user = userEvent.setup();
+      const server = setup();
+      await visit(user, "Alice");
+      await visit(user, "Old janitor");
+      expect(screen.getByRole("dialog", { name: "New voice" })).toBeInTheDocument();
+      await visit(user, "Alice");
+      await fillClone(user);
+      await click(user, "clone and hear it");
+      await clickNext(user, "save voice");
+      await waitFor(() =>
+        expect(server.jsonBodyOf("POST", "/assignment/cast")).toEqual({ character_id: "alice", voice_id: "v-new" }),
+      );
+    }, 15000);
+
+    it("lets the character go when their design is discarded", async () => {
+      const user = userEvent.setup();
+      let designs = [alices];
+      setup()
+        .on("GET", "/api/designs", () => ({ designs }))
+        .on("DELETE", DESIGN, () => {
+          designs = [];
+          return jsonResponse(null, 204);
+        });
+      await visit(user, "Alice");
+      await click(user, "discard");
+      await clickNext(user, "yes");
+      expect(await screen.findByRole("dialog", { name: "New voice" })).toBeInTheDocument();
+      expect(screen.getByLabelText("describe the voice")).toHaveValue("");
+    }, 15000);
+  });
 
   it.each([
     [422, "unknown_character", "unknown character in this attribution: alice", /Alice is no longer in this book/],
@@ -285,7 +351,7 @@ describe("New voice window: describe", () => {
     const server = serve().get(DESIGN, makeDesign({ for_character: ALICE }));
     server.error("POST", "/api/books/b1/assignment/cast", status, code, message);
     renderWithProviders(<NewVoiceDialog designId={ID} onClose={onClose} />);
-    await user.click(within(await screen.findByRole("listitem", { name: "take 1" })).getByRole("button"));
+    await user.click(within(await takeRow(1)).getByRole("button"));
     const line = await screen.findByText(says);
     expect(line).toHaveTextContent("Saved Old janitor to your voices.");
     expect(screen.queryByText(message)).not.toBeInTheDocument();
@@ -300,7 +366,7 @@ describe("New voice window: describe", () => {
     const server = serve().get(DESIGN, makeDesign({ for_character: ALICE }));
     server.error("POST", "/api/books/b1/assignment/cast", 404, "not_found", "book 'b1' has no attribution; run attribute first");
     renderWithProviders(<NewVoiceDialog designId={ID} onClose={() => {}} />);
-    await user.click(within(await screen.findByRole("listitem", { name: "take 1" })).getByRole("button"));
+    await user.click(within(await takeRow(1)).getByRole("button"));
     expect(await screen.findByText("The speakers haven't been found in this book yet.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "try again" })).toBeEnabled();
   });
@@ -310,7 +376,7 @@ describe("New voice window: describe", () => {
     let reads = 0;
     const server = serve().on("GET", DESIGN, () => (++reads === 1 ? makeDesign() : new Promise(() => {})));
     renderWithProviders(<NewVoiceDialog designId={ID} onClose={() => {}} />);
-    const row = await screen.findByRole("listitem", { name: "take 1" });
+    const row = await takeRow(1);
     await user.click(within(row).getByRole("button", { name: "keep this one" }));
     await screen.findByText(/Cast it on any character/);
     expect(within(row).getByText("kept")).toBeInTheDocument();
@@ -330,7 +396,7 @@ describe("New voice window: moving between steps", () => {
     renderWithProviders(
       <NewVoiceDialog forCharacter={{ ...forAlice, description: "Low" }} designId={ID} onClose={onClose} />,
     );
-    await screen.findByRole("listitem", { name: "take 1" });
+    await takeRow(1);
     const back = screen.getByRole("button", { name: "back" });
     await user.click(back);
     expect(back).not.toBeInTheDocument(); // never the same button under a new name
@@ -340,6 +406,19 @@ describe("New voice window: moving between steps", () => {
     await click(user, "cancel");
     expect(count(server, "POST", "/api/designs")).toBe(0);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("a double click on open never keeps a take nobody heard", async () => {
+    const user = userEvent.setup();
+    const mine = makeDesign({ name: "Alice", for_character: ALICE });
+    const server = serve().get("/api/designs", { designs: [mine] }).get(DESIGN, mine);
+    renderWithProviders(<NewVoiceDialog onClose={() => {}} />);
+    await click(user, "open");
+    const row = await screen.findByRole("listitem", { name: "take 1" });
+    await user.click(within(row).getByRole("button", { name: "keep this one" }));
+    expect(count(server, "POST", `${DESIGN}/keep`)).toBe(0);
+    await user.click(within(await takeRow(1)).getByRole("button", { name: "keep this one" }));
+    await waitFor(() => expect(count(server, "POST", `${DESIGN}/keep`)).toBe(1));
   });
 
   it("a second Enter never saves a clone nobody heard, nor closes the window", async () => {
@@ -417,7 +496,7 @@ describe("New voice window: unfinished voices", () => {
     const list = await screen.findByRole("list", { name: "unfinished voices" });
     expect(within(list).getAllByRole("listitem")).toHaveLength(1);
     await user.click(within(list).getByRole("button", { name: "open" }));
-    await user.click(within(await screen.findByRole("listitem", { name: "take 3" })).getByRole("button"));
+    await user.click(within(await takeRow(3)).getByRole("button"));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(server.jsonBodyOf("POST", "/assignment/cast")).toEqual({ character_id: "alice", voice_id: "v-new" });
   });
@@ -437,8 +516,46 @@ describe("New voice window: unfinished voices", () => {
     await click(user, "no");
     expect(count(server, "DELETE", "/api/designs/111111111111")).toBe(0);
     await click(user, "discard");
-    await click(user, "yes");
+    await clickNext(user, "yes");
     await waitFor(() => expect(screen.queryByRole("list", { name: "unfinished voices" })).not.toBeInTheDocument());
+  });
+
+  it("a double click on discard is not a yes", async () => {
+    const user = userEvent.setup();
+    const server = serve().get("/api/designs", { designs: [janitor] });
+    renderWithProviders(<NewVoiceDialog onClose={() => {}} />);
+    await click(user, "discard");
+    await click(user, "yes");
+    expect(count(server, "DELETE", "/api/designs/111111111111")).toBe(0);
+    expect(screen.getByRole("button", { name: "yes" })).toBeInTheDocument();
+  });
+
+  it("a discard that finishes late never takes the focus from what is being typed", async () => {
+    const user = userEvent.setup();
+    let designs = [janitor, alices];
+    let finish = () => {};
+    serve()
+      .on("GET", "/api/designs", () => ({ designs }))
+      .on("DELETE", "/api/designs/111111111111", () =>
+        new Promise((resolve) => {
+          finish = () => {
+            designs = [alices];
+            resolve(jsonResponse(null, 204));
+          };
+        }),
+      );
+    renderWithProviders(<NewVoiceDialog onClose={() => {}} />);
+    await user.click(within(await screen.findByRole("listitem", { name: "Old janitor" })).getByRole("button", { name: "discard" }));
+    await clickNext(user, "yes");
+    expect(screen.getByRole("button", { name: "yes" })).toHaveFocus(); // Esc still works while it waits
+    const box = screen.getByLabelText("describe the voice");
+    await user.click(box);
+    await user.keyboard("A gruff");
+    finish();
+    await waitFor(() => expect(screen.queryByRole("listitem", { name: "Old janitor" })).not.toBeInTheDocument());
+    await user.keyboard(" man");
+    expect(box).toHaveFocus();
+    expect(box).toHaveValue("A gruff man");
   });
 
   it("a refused discard says why, not that a series exists", async () => {
@@ -447,7 +564,7 @@ describe("New voice window: unfinished voices", () => {
     server.error("DELETE", "/api/designs/111111111111", 409, "conflict", "the takes are being made");
     renderWithProviders(<NewVoiceDialog onClose={() => {}} />);
     await click(user, "discard");
-    await click(user, "yes");
+    await clickNext(user, "yes");
     expect(await screen.findByRole("alert")).toHaveTextContent("It can't be discarded: it is being made");
     await waitFor(() => expect(screen.getByRole("button", { name: "discard" })).toHaveFocus());
   });
@@ -471,13 +588,14 @@ describe("New voice window: unfinished voices", () => {
     expect(within(await row("Old janitor")).getByRole("button", { name: "discard" })).toHaveFocus();
 
     await user.keyboard("{Enter}");
+    await waitOutDoubleClick();
     await user.keyboard("{Enter}"); // "yes" has the focus
     await waitFor(() => expect(screen.queryByRole("listitem", { name: "Old janitor" })).not.toBeInTheDocument());
     expect(within(await row("Alice")).getByRole("button", { name: "open" })).toHaveFocus();
     expect(said).toHaveTextContent("Discarded Old janitor.");
 
     await click(user, "discard");
-    await click(user, "yes");
+    await clickNext(user, "yes");
     await waitFor(() => expect(screen.queryByRole("list", { name: "unfinished voices" })).not.toBeInTheDocument());
     expect(screen.getByLabelText("describe the voice")).toHaveFocus();
     expect(said).toHaveTextContent("Discarded Alice.");
@@ -496,10 +614,10 @@ describe("New voice window: unfinished voices", () => {
         return jsonResponse(null, 204);
       });
     const { queryClient, unmount } = renderWithProviders(<NewVoiceDialog designId="111111111111" onClose={() => {}} />);
-    await screen.findByRole("listitem", { name: "take 1" });
+    await takeRow(1);
     await click(user, "back");
-    await click(user, "discard");
-    await click(user, "yes");
+    await clickNext(user, "discard");
+    await clickNext(user, "yes");
     await waitFor(() => expect(screen.queryByRole("list", { name: "unfinished voices" })).not.toBeInTheDocument());
     unmount();
     const again = renderWithProviders(<NewVoiceDialog designId="111111111111" onClose={() => {}} />, { queryClient });

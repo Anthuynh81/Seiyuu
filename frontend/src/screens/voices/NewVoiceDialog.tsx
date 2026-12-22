@@ -59,8 +59,8 @@ export function NewVoiceDialog({
   // every field lives here, not in its tab: a tab that isn't shown is unmounted
   const [step, setStep] = useState<Step>(designId ? { at: "takes", designId } : { at: "form" });
   const [way, setWay] = useState<Way>("describe");
-  // the design last gone back from, in a window without a character of its own: what is made
-  // next is for the same character
+  // the design last gone back from with nothing typed yet, in a window without a character of
+  // its own: what is made next is for the same character, unless the user says otherwise
   const [leftDesign, setLeftDesign] = useState<DesignOut | null>(null);
   const formFor = windowFor ?? leftDesign?.for_character ?? null;
   // null: nothing typed yet, still the suggestion
@@ -173,8 +173,17 @@ export function NewVoiceDialog({
 
   const backToForm = () => {
     dropDraft();
-    if (step.at === "takes" && !windowFor) setLeftDesign(run.design ?? null);
+    // only into an empty form: whatever was typed there before looking at these takes is another
+    // voice, and must not end up on this design's character
+    const untouched = typedName === null && typed === null && line === "" && clone.file === null;
+    if (step.at === "takes" && !windowFor && untouched) setLeftDesign(run.design ?? null);
     setStep({ at: "form" });
+  };
+
+  const notForThem = () => {
+    setTypedName(name);
+    setTyped(description);
+    setLeftDesign(null);
   };
 
   // a save or a cast under way decides what the window says next: don't let it be closed
@@ -183,7 +192,7 @@ export function NewVoiceDialog({
   const starting = start.isPending || makeDraft.isPending;
   const gone = castTargetGone(cast.error); // "try again" turns into "done"
   const stage = {
-    step: saved?.target ? (gone ? "gone" : "cast") : saved && step.at === "listen" ? "saved" : step.at,
+    step: saved?.target ? (gone ? "gone" : "cast") : saved && step.at === "listen" ? "saved" : step.at === "takes" && !run.design ? "reading" : step.at,
     busy: settling || starting || resume.isPending,
   };
   const title = target ? `New voice for ${whoFor(target)}` : "New voice";
@@ -345,6 +354,14 @@ export function NewVoiceDialog({
       }
     >
       {nameField}
+      {!windowFor && formFor && (
+        <p className="m-0 mt-2 text-xs text-ink-2">
+          It will be {whoFor(formFor)}'s voice.{" "}
+          <button className="link" onClick={notForThem}>
+            not for {whoFor(formFor)}
+          </button>
+        </p>
+      )}
       <p role="status" className="sr-only">
         {discarded && `Discarded ${discarded}.`}
       </p>
@@ -363,7 +380,10 @@ export function NewVoiceDialog({
             <UnfinishedDesigns
               only={windowFor}
               onOpen={(id) => setStep({ at: "takes", designId: id })}
-              onDiscarded={setDiscarded}
+              onDiscarded={(d) => {
+                setDiscarded(d.name);
+                if (leftDesign?.design_id === d.design_id) setLeftDesign(null);
+              }}
             />
             <label htmlFor="design-description">describe the voice</label>
             <textarea

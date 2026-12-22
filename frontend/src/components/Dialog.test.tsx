@@ -75,4 +75,27 @@ describe("TalkDialog", () => {
     rerender(at("two", true));
     expect(screen.getByLabelText("name")).toHaveFocus();
   });
+
+  it("a double click that lands beside the next, shorter step does not close the window; Escape does", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onTick = vi.fn();
+    const at = (step: string) => (
+      <TalkDialog title="New voice" step={step} onClose={onClose}>
+        <input type="checkbox" onChange={onTick} />
+      </TalkDialog>
+    );
+    const { rerender } = render(at("one"));
+    const beside = document.querySelector(".overlay")!;
+    rerender(at("two"));
+    await user.click(beside);
+    expect(onClose).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("checkbox")); // the body waits too
+    expect(onTick).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await waitOutDoubleClick();
+    await user.click(beside);
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
 });

@@ -1,8 +1,8 @@
 import { type MouseEvent, type ReactNode, useLayoutEffect, useRef } from "react";
 import { Dialog as AriaDialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 
-/** A double click started on one step must not reach the button the next step puts there. */
-const STEP_GUARD_MS = 350;
+/** A double click started on one step must not reach what the next step puts there. */
+export const STEP_GUARD_MS = 350;
 
 /** Talkback modal: focus trap, Esc, and click-outside from react-aria; the .overlay/.dialog
     skin (raised surface, strong hairline, square corners) from the component layer. Header
@@ -23,7 +23,7 @@ export function TalkDialog({
   children: ReactNode;
   footer?: ReactNode;
   /** for a window with steps, which one is showing: when it changes, the focus goes to the title
-      and the footer ignores clicks for a moment. Give each step's footer buttons their own keys. */
+      and clicks are ignored for a moment, beside the window too. Give each step's footer buttons their own keys. */
   step?: string;
   /** something was sent and the button that sent it is disabled: it can't keep the focus */
   busy?: boolean;
@@ -41,14 +41,19 @@ export function TalkDialog({
     if (moved) changedAt.current = performance.now();
     if (moved || document.activeElement?.matches(":disabled")) heading.current?.focus();
   }, [step, busy]);
-  const guardFooter = (e: MouseEvent) => {
-    if (performance.now() - changedAt.current < STEP_GUARD_MS) e.stopPropagation();
+  const justChanged = () => performance.now() - changedAt.current < STEP_GUARD_MS;
+  const guard = (e: MouseEvent) => {
+    if (!justChanged()) return;
+    e.stopPropagation();
+    e.preventDefault(); // a tick box or a label acts without a handler of its own
   };
   return (
     <ModalOverlay
       isOpen
       isDismissable={canDismiss}
       isKeyboardDismissDisabled={!canDismiss}
+      // the window is centred, so a shorter step can leave the pointer outside it
+      shouldCloseOnInteractOutside={() => !justChanged()}
       onOpenChange={(open) => {
         if (!open) onClose?.();
       }}
@@ -66,9 +71,11 @@ export function TalkDialog({
               </button>
             )}
           </div>
-          <div className="db">{children}</div>
+          <div className="db" onClickCapture={guard}>
+            {children}
+          </div>
           {footer && (
-            <div className="df" onClickCapture={guardFooter}>
+            <div className="df" onClickCapture={guard}>
               {footer}
             </div>
           )}

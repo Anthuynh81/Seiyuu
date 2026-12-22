@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { CharactersOverview, CloudSlotsOut, EngineVoicesOut, VoiceOut } from "../api/types";
 import { makeBook, makeDesign, makeJob, makeTake } from "../test/fixtures";
-import { errorResponse, jsonResponse, mockApi, renderWithProviders } from "../test/utils";
+import { errorResponse, jsonResponse, mockApi, renderWithProviders, waitOutDoubleClick } from "../test/utils";
 import { Voices } from "./Voices";
 
 function makeVoice(overrides: Partial<VoiceOut> = {}): VoiceOut {
@@ -230,6 +230,7 @@ describe("Voices", () => {
     const { router } = renderWithProviders(<Voices />, { route: "/voices?design=0123456789ab&x=1" });
     const dialog = await screen.findByRole("dialog", { name: "New voice for Alice" });
     expect(within(dialog).getAllByRole("listitem")).toHaveLength(3);
+    await waitOutDoubleClick();
     await user.click(within(dialog).getByRole("button", { name: "close" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(router.state.location.search).toBe("?x=1");
