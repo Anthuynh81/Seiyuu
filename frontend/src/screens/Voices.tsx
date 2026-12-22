@@ -1,14 +1,15 @@
 import { useCallback, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 
-import { useBooks, useCloudSlots, useVoices } from "../api/hooks";
+import { useBooks, useCloudSlots, useUnfinishedDesigns, useVoices } from "../api/hooks";
 import { PlainError } from "../components/PlainError";
 import { TalkSelect } from "../components/Select";
 import { SCREENS } from "../lib/glossary";
 import { AddVoiceDialog } from "./voices/AddVoiceDialog";
-import { CloneDialog } from "./voices/CloneDialog";
-import { DesignDialog } from "./voices/DesignDialog";
 import type { DuplicateRecipe } from "./voices/helpers";
+import { NewVoiceDialog } from "./voices/NewVoiceDialog";
 import { VoiceCardView } from "./voices/VoiceCardView";
+import { WaitingDesigns } from "./voices/WaitingDesigns";
 
 /* -------------------------------------------------- the screen */
 
@@ -18,7 +19,21 @@ export function Voices() {
   const voices = useVoices();
   const slots = useCloudSlots();
   const books = useBooks();
-  const [dialog, setDialog] = useState<"none" | "add" | "clone" | "design">("none");
+  const unfinished = useUnfinishedDesigns();
+  const [dialog, setDialog] = useState<"none" | "add" | "new">("none");
+  // ?design=<id> opens the New voice window on that design's takes (a finish notice links here)
+  const [params, setParams] = useSearchParams();
+  const designId = params.get("design");
+  const openDesign = (id: string | null) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (id === null) next.delete("design");
+        else next.set("design", id);
+        return next;
+      },
+      { replace: true },
+    );
   const [duplicate, setDuplicate] = useState<DuplicateRecipe | null>(null);
   const [query, setQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | "preset" | "blend" | "cloned">("all");
@@ -92,11 +107,15 @@ export function Voices() {
               setDialog("add");
             }}
           >
-            add voice
+            Kokoro quick draft
           </button>
-          <button className="key ml-2" onClick={() => setDialog("clone")}>new clone</button>
-          <button className="key ml-2" onClick={() => setDialog("design")}>describe a voice</button>
+          <button className="key ml-2" onClick={() => setDialog("new")}>new voice</button>
         </div>
+        <WaitingDesigns
+          designs={unfinished.data?.designs ?? []}
+          onOpen={openDesign}
+          onOpenList={() => setDialog("new")}
+        />
         <div className="voicetools">
           <input
             type="search"
@@ -153,7 +172,7 @@ export function Voices() {
         ))}
         {voices.data && voices.data.voices.length === 0 && (
           <div className="loadline p-3.5">
-            no voices yet — add a preset to get narrating, or clone from a reference clip
+            no voices yet — make a new voice by describing it or cloning a clip, or start with a Kokoro quick draft
           </div>
         )}
         {voices.data && all.length > 0 && shown.length === 0 && (
@@ -184,8 +203,16 @@ export function Voices() {
           }}
         />
       )}
-      {dialog === "clone" && <CloneDialog onClose={() => setDialog("none")} />}
-      {dialog === "design" && <DesignDialog onClose={() => setDialog("none")} />}
+      {(designId !== null || dialog === "new") && (
+        <NewVoiceDialog
+          key={designId ?? "new"}
+          designId={designId ?? undefined}
+          onClose={() => {
+            setDialog("none");
+            if (designId !== null) openDesign(null);
+          }}
+        />
+      )}
     </section>
   );
 }

@@ -192,6 +192,7 @@ export type JobErrorId =
   | "no_speakers_yet"
   | "not_recorded"
   | "not_cast"
+  | "unknown_character"
   | "not_built"
   | "nothing_to_undo"
   | "prerequisite"
@@ -555,6 +556,24 @@ const RULES: Rule[] = [
     explain: () => ({
       summary: "The voices haven't been cast for this book yet.",
       fix: `Cast them on ${SCREENS.review} first.`,
+    }),
+  },
+  {
+    // casting one character (review.py cast_one) has its own code for the same thing
+    id: "not_cast",
+    codes: ["not_cast"],
+    explain: () => ({
+      summary: "The voices haven't been cast for this book yet.",
+      fix: `Cast them on ${SCREENS.review} first.`,
+    }),
+  },
+  {
+    // casting one character who was merged away, or found again under another id
+    id: "unknown_character",
+    codes: ["unknown_character"],
+    explain: () => ({
+      summary: "That character is no longer in this book.",
+      fix: `See who is in it on ${SCREENS.review}.`,
     }),
   },
   {

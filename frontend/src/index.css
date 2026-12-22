@@ -485,21 +485,24 @@ details.fine summary:hover { color: var(--tungsten); }
 .attname { background: transparent; border: none; border-bottom: 1px solid var(--paper-ink-2); color: var(--paper-ink); font-family: var(--mono); width: 110px; padding: 1px 3px; }
 
 /* form controls on console surfaces */
-.dialog input[type="text"] { background: var(--booth-0); border: 1px solid var(--hairline); color: var(--ink); font: inherit; padding: 6px 9px; }
+.dialog input[type="text"], .dialog textarea { background: var(--booth-0); border: 1px solid var(--hairline); color: var(--ink); font: inherit; padding: 6px 9px; }
 .dialog label { display: block; font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); margin: 14px 0 5px; }
 .dialog label:first-child { margin-top: 0; }
 .dialog input[type="text"] { flex: 1; width: 100%; }
+.dialog textarea { display: block; width: 100%; resize: vertical; }
 .dialog select { flex: 1; }
 
 /* dialogs */
 .overlay { position: fixed; inset: 0; background: var(--scrim); display: none; align-items: center; justify-content: center; z-index: 50; }
 .overlay.on { display: flex; }
-.dialog { background: var(--raised); border: 1px solid var(--hairline-strong); width: 520px; max-width: 92vw; }
-.dialog .dbody { outline: none; }
-.dialog .dh { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--hairline); }
+/* never taller than the screen: the title and the footer stay, the body scrolls */
+.dialog { background: var(--raised); border: 1px solid var(--hairline-strong); width: 520px; max-width: 92vw; max-height: 92vh; display: flex; flex-direction: column; }
+.dialog .dbody { outline: none; display: flex; flex-direction: column; min-height: 0; }
+.dialog .dh { flex: none; display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--hairline); }
 .dialog .dh b, .dialog .dh .dt { font-size: 15px; font-weight: 600; margin: 0; }
-.dialog .db { padding: 16px; }
-.dialog .df { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--hairline); }
+.dialog .dh .dt:focus { outline: none; }
+.dialog .db { padding: 16px; min-height: 0; overflow-y: auto; }
+.dialog .df { flex: none; display: flex; justify-content: flex-end; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--hairline); }
 
 /* drawer: the same modal grammar docked to the right edge, full height */
 .overlay.drawer-ov { justify-content: flex-end; align-items: stretch; }

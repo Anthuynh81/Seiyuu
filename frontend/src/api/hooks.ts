@@ -13,9 +13,11 @@ import type {
   CastDesignedOut,
   CastPlan,
   DeliveryUpdate,
+  CloneDraftOut,
   ClonedVoiceOut,
   DesignCreate,
   DesignOut,
+  DesignsOut,
   DesignStartedOut,
   RowUpdate,
   BookDeletedOut,
@@ -735,6 +737,24 @@ export function useSaveAssignment(bookId: string) {
   });
 }
 
+/** Cast ONE character (NARRATOR_ROW = the narrator) in the book's saved cast; nobody else
+    changes. The book travels with the call, never with the screen: the window that made the
+    voice may still be open after the page behind it moved to another book. */
+export function useCastVoice() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { bookId: string; characterId: string; voiceId: string }) =>
+      postJson<VoiceAssignment>(`/api/books/${encodeURIComponent(input.bookId)}/assignment/cast`, {
+        character_id: input.characterId,
+        voice_id: input.voiceId,
+      }),
+    onSuccess: (saved, { bookId }) => {
+      qc.setQueryData(["assignment", bookId], saved);
+      invalidateCasting(qc, bookId);
+    },
+  });
+}
+
 // -- series / library voice consistency (F5) -------------------------------------------------
 
 /** All declared series (global registry). */
@@ -825,29 +845,47 @@ export function useCreateVoice() {
   });
 }
 
-export function useCloneVoice() {
-  const qc = useQueryClient();
+/** Clone a clip into a draft: a voice that can be heard but is not in the library yet. */
+export function useCreateCloneDraft() {
   return useMutation({
-    mutationFn: (input: {
-      file: File;
-      name: string;
-      engine: string;
-      attestedBy: string;
-      replace?: boolean;
-      transcript?: string;
-    }) => {
+    mutationFn: (input: { file: File; name: string; attestedBy: string; transcript?: string }) => {
       const form = new FormData();
       form.append("file", input.file);
       form.append("name", input.name);
-      form.append("engine", input.engine);
       form.append("consent", "true");
       form.append("attested_by", input.attestedBy);
-      if (input.replace) form.append("replace", "true");
       if (input.transcript?.trim()) form.append("transcript", input.transcript.trim());
-      return postForm<ClonedVoiceOut>("/api/voices/clone", form);
+      return postForm<CloneDraftOut>("/api/voices/clone/drafts", form);
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["voices"] }),
   });
+}
+
+/** A voice just saved: list it now, from the reply. It is cast at once, and the refetch can take
+    seconds on a busy server: until then its row would read as having no voice. */
+function addVoice(qc: QueryClient, voice: VoiceOut) {
+  qc.setQueryData<VoiceListOut>(
+    ["voices"],
+    (cur) => cur && { ...cur, voices: [...cur.voices.filter((v) => v.voice_id !== voice.voice_id), voice] },
+  );
+  void qc.invalidateQueries({ queryKey: ["voices"] });
+}
+
+/** Save a draft as a library voice, with the sample already heard. The draft is gone after. */
+export function useSaveCloneDraft() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ draftId, name }: { draftId: string; name: string }) =>
+      postJson<ClonedVoiceOut>(`${cloneDraftUrl(draftId)}/save`, { name }),
+    onSuccess: (voice) => addVoice(qc, voice),
+  });
+}
+
+export const cloneDraftUrl = (draftId: string) => `/api/voices/clone/drafts/${encodeURIComponent(draftId)}`;
+
+/** Fire and forget: nobody is left to tell, and the server purges old drafts anyway.
+    `keepalive` lets it finish when the page is going away. */
+export function discardCloneDraft(draftId: string): void {
+  api<void>(cloneDraftUrl(draftId), { method: "DELETE", keepalive: true }).catch(() => {});
 }
 
 /** The book's cast plan (Qwen-first casting); null until it has been described. Refreshed by
@@ -942,34 +980,86 @@ export function useCastTake(bookId: string) {
   });
 }
 
+/** One design's detail; under its own word so no id can collide with ["designs","unfinished"]. */
+const designKey = (designId: string | null) => ["designs", "one", designId] as const;
+
+/** A design whose job was just queued: show it as being made at once, and refresh the list. */
+function designQueued(qc: QueryClient, out: DesignStartedOut) {
+  qc.invalidateQueries({ queryKey: ["designs"] });
+  qc.setQueryData<DesignOut>(designKey(out.design.design_id), { ...out.design, live_job_id: out.job.job_id });
+  qc.setQueryData(["jobs", "one", out.job.job_id], out.job);
+  qc.invalidateQueries({ queryKey: ["jobs", "live"] });
+}
+
 /** Start a voice design: a `design` job makes the takes (GET /api/designs/{id} shows them). */
 export function useStartDesign() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: DesignCreate) => postJson<DesignStartedOut>("/api/designs", input),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["jobs"] }),
+    onSuccess: (out) => designQueued(qc, out),
+  });
+}
+
+/** Make the takes a stopped or failed design is missing. */
+export function useResumeDesign() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (designId: string) =>
+      postJson<DesignStartedOut>(`/api/designs/${encodeURIComponent(designId)}/resume`, {}),
+    onSuccess: (out) => designQueued(qc, out),
+    // refused: another tab queued it, or nothing is missing any more
+    onError: () => qc.invalidateQueries({ queryKey: ["designs"] }),
+  });
+}
+
+/** Voices the user started describing and hasn't picked a take for, newest first. Refreshed by
+    JobCompletionWatcher when a design job ends, and by start / resume / keep / discard. */
+export function useUnfinishedDesigns() {
+  return useQuery({
+    queryKey: ["designs", "unfinished"],
+    queryFn: () => api<DesignsOut>("/api/designs"),
+  });
+}
+
+export function useDiscardDesign() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (designId: string) =>
+      api<void>(`/api/designs/${encodeURIComponent(designId)}`, { method: "DELETE" }),
+    onSettled: (_out, error, designId) => {
+      // its takes are gone (or already were): a link to it must not show the ones read before
+      if (!error || (error instanceof ApiError && error.code === "not_found")) {
+        qc.removeQueries({ queryKey: designKey(designId) });
+      }
+      return qc.invalidateQueries({ queryKey: ["designs", "unfinished"] });
+    },
   });
 }
 
 /** One design's takes so far; polls while its job is live (takes land one by one). */
 export function useDesign(designId: string | null, live: boolean) {
   return useQuery({
-    queryKey: ["designs", designId],
+    queryKey: designKey(designId),
     queryFn: () => api<DesignOut>(`/api/designs/${encodeURIComponent(designId ?? "")}`),
     enabled: designId !== null,
     refetchInterval: live ? 2000 : false,
   });
 }
 
-/** Keep one take as a library voice (a Qwen3-TTS clone of it). */
-export function useKeepDesignTake(designId: string) {
+/** Keep one take as a library voice (a clone of it). */
+export function useKeepDesignTake() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: { take: number; name?: string }) =>
-      postJson<VoiceOut>(`/api/designs/${encodeURIComponent(designId)}/keep`, input),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["voices"] });
-      qc.invalidateQueries({ queryKey: ["designs", designId] });
+    mutationFn: ({ designId, ...body }: { designId: string; take: number; name?: string }) =>
+      postJson<VoiceOut>(`/api/designs/${encodeURIComponent(designId)}/keep`, body),
+    onSuccess: (voice, { designId, take }) => {
+      addVoice(qc, voice);
+      // now, not after the refetch: until then the take could be kept a second time
+      qc.setQueryData<DesignOut>(
+        designKey(designId),
+        (d) => d && { ...d, takes: d.takes.map((t) => (t.take === take ? { ...t, kept_voice_id: voice.voice_id } : t)) },
+      );
+      qc.invalidateQueries({ queryKey: ["designs"] });
     },
   });
 }
@@ -977,12 +1067,13 @@ export function useKeepDesignTake(designId: string) {
 /** Synthesize a voice sample. `text` (≤500 chars, the endpoint's limit — see
     lib/audition.ts auditionLine) is what it speaks, e.g. a character's own line; omitted, the
     server's default sentence plays. The mutation variable stays the explicit paid
-    confirmation, so no retry can silently upgrade an unpaid attempt. */
-export function useAudition(voiceId: string, text?: string) {
+    confirmation, so no retry can silently upgrade an unpaid attempt. `url` is where the sample
+    is made: a library voice's audition, or an unsaved clone's sample. */
+export function useAudition(url: string, text?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (confirmPaid: boolean) =>
-      postJson<AuditionOut>(`/api/voices/${voiceId}/audition`, {
+      postJson<AuditionOut>(url, {
         confirm_paid: confirmPaid,
         ...(text ? { text } : {}),
       }),

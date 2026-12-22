@@ -560,12 +560,31 @@ export interface CastDesignedOut {
   assignment: VoiceAssignment;
 }
 
+/** A clone that can be heard before it is saved (POST /api/voices/clone/drafts). It is not in
+    the library until it is saved; one never saved or discarded is purged after a day. */
+export interface CloneDraftOut {
+  draft_id: string;
+  name: string;
+  engine: string;
+  transcript: string | null; // what the clip was taken to say; null = cloned from the sound alone
+  clone_note: string | null;
+  sample_url: string | null;
+}
+
+/** Who a new voice is for. `character_id` is NARRATOR_ROW for the narrator. */
+export interface VoiceFor {
+  book_id: string;
+  character_id: string;
+  name: string;
+}
+
 /** Voice design (Qwen3-TTS VoiceDesign): POST /api/designs and friends. */
 export interface DesignCreate {
   name: string;
   description: string;
   sample_text?: string;
   takes?: number;
+  for_character?: VoiceFor;
 }
 
 export interface DesignTakeOut {
@@ -588,6 +607,15 @@ export interface DesignOut {
   takes_requested: number;
   takes: DesignTakeOut[];
   recommended: number | null;
+  created_at: string | null; // null on designs from before it was recorded
+  for_character: VoiceFor | null;
+  live_job_id: string | null; // the queued/running job making its takes
+  incomplete: boolean; // takes are missing: POST /api/designs/{id}/resume makes them
+}
+
+/** GET /api/designs: the ones still waiting for a take to be picked, newest first. */
+export interface DesignsOut {
+  designs: DesignOut[];
 }
 
 export interface DesignStartedOut {

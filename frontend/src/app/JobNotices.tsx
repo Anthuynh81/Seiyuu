@@ -45,15 +45,14 @@ function Notice({ job, name, onDismiss: dismissId }: { job: JobOut; name: string
 
   const headline = finishedHeadline(job, name);
   const isBook = isBookSubject(job.book_id);
-  // a voice design's takes (or its failure) are on the Voices screen
+  const designId = designSubject(job.book_id);
+  const bookStep = !isBook ? undefined : failed ? (["render", `Open ${SCREENS.render}`] as const) : NEXT[job.kind];
+  // a voice design's takes (or its failure) open on the Voices screen. Only a book may go in
+  // ?book=: whatever is there becomes the remembered current book.
   const next =
-    designSubject(job.book_id) !== null
-      ? (["voices", `Open ${SCREENS.voices}`] as const)
-      : !isBook
-        ? undefined
-        : failed
-          ? (["render", `Open ${SCREENS.render}`] as const)
-          : NEXT[job.kind];
+    designId !== null
+      ? { to: `/voices?design=${encodeURIComponent(designId)}`, label: `Open ${SCREENS.voices}` }
+      : bookStep && { to: `/${bookStep[0]}?book=${encodeURIComponent(job.book_id)}`, label: bookStep[1] };
   const cls = failed ? "fail" : job.state === "canceled" ? "stop" : "";
   return (
     <div
@@ -76,11 +75,11 @@ function Notice({ job, name, onDismiss: dismissId }: { job: JobOut; name: string
             <button
               className="link"
               onClick={() => {
-                nav(`/${next[0]}?book=${encodeURIComponent(job.book_id)}`);
+                nav(next.to);
                 if (!failed) onDismiss();
               }}
             >
-              {next[1]}
+              {next.label}
             </button>
           </div>
         )}

@@ -7,6 +7,7 @@ the real one (it only sees a fake engine), so the acquire/free discipline is exe
 import json
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 
 import numpy as np
 import pytest
@@ -18,16 +19,18 @@ from seiyuu.api.main import create_app
 from seiyuu.cli import main
 from seiyuu.engines.audio import AudioFile
 from seiyuu.engines.qwen3tts_engine import REF_TEXT_DIGEST_KEY, reference_text_digest
-from seiyuu.repository import JobState
+from seiyuu.repository import JobKind, JobState
 from seiyuu.services import ServiceError
 from seiyuu.services.voice_design import (
     CONSENT_TEXT,
     MAX_TAKES,
     SOURCE,
     design_dir,
+    is_incomplete,
     keep_take,
     load_record,
     run_design,
+    save_record,
     start_design,
     take_path,
     take_seed,
@@ -432,3 +435,269 @@ def test_a_breeze_designed_voice_says_so(tmp_path):
     meta = keep_take(directory, 1, library=VoiceLibrary(tmp_path / "voices"), engine="breeze")
     assert meta.source == "breeze_design" and meta.engine == "breeze"
     assert meta.consent.attested_by == "Seiyuu voice design (Breeze TTS 2)"
+
+
+# -- unfinished designs: list, resume, discard ---------------------------------------------------
+
+FOR = {"book_id": "bk", "character_id": "kim", "name": "Kim Soleum"}
+
+
+def _made(client, takes=3, **kw):
+    """A design on disk (no job), as a cancelled run would leave it with ``takes=0``."""
+    data_dir = client.app.state.settings.data_dir
+    record = start_design(
+        data_dir, **{"name": "Janitor", "description": "gruff", "text": TEXT, "takes": 3, **kw}
+    )
+    directory = design_dir(data_dir, record.design_id)
+    if takes:
+        run_design(directory, engine=Designer(), validator=Checker(), gpu=Gpu())
+    return record.design_id, directory
+
+
+def _edit(directory, **fields):
+    path = directory / "design.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**raw, **fields}), encoding="utf-8")
+
+
+def _listed(client):
+    resp = client.get("/api/designs")
+    assert resp.status_code == 200, resp.text
+    return [d["design_id"] for d in resp.json()["designs"]]
+
+
+def _live_job(client, design_id):
+    """A queued job row the runner never sees."""
+    return client.app.state.store.create(
+        f"design:{design_id}", JobKind.DESIGN, params={"design_id": design_id}
+    )
+
+
+def _refused(resp):
+    return resp.status_code, resp.json()["error"]["code"]
+
+
+def test_api_a_design_remembers_who_it_is_for(client):
+    body = {"name": "Kim", "description": "dry and calm", "takes": 1, "for_character": FOR}
+    started = client.post("/api/designs", json=body).json()
+    design = started["design"]
+    assert design["for_character"] == FOR and design["incomplete"] is True
+    assert design["live_job_id"] == started["job"]["job_id"]
+    assert datetime.fromisoformat(design["created_at"]).utcoffset() == timedelta(0)
+    _wait_terminal(client, started["job"]["job_id"])
+    again = client.get(f"/api/designs/{design['design_id']}").json()
+    assert again["live_job_id"] is None and again["incomplete"] is False
+    assert again["for_character"] == FOR
+    for bad in ({**FOR, "name": ""}, {**FOR, "name": "x" * 81}, {**FOR, "x": 1}, {"name": "Kim"}):
+        assert client.post("/api/designs", json={**body, "for_character": bad}).status_code == 422
+
+
+def test_api_lists_only_unfinished_designs_of_the_user_newest_first(client):
+    assert _listed(client) == []
+    first, first_dir = _made(client)
+    second, second_dir = _made(client, takes=0)
+    _edit(first_dir, created_at="2026-12-01T10:00:00Z")
+    _edit(second_dir, created_at="2026-12-01T10:00:00.5Z")
+    kept, kept_dir = _made(client)
+    keep_take(kept_dir, 1, library=VoiceLibrary(client.app.state.settings.voices_dir))
+    _made(client, origin="cast")
+    old, old_dir = _made(client)
+    raw = json.loads((old_dir / "design.json").read_text(encoding="utf-8"))
+    for field in ("origin", "created_at", "for_character"):
+        del raw[field]
+    (old_dir / "design.json").write_text(json.dumps(raw), encoding="utf-8")
+    _damaged, damaged_dir = _made(client)
+    (damaged_dir / "design.json").write_text("{nope", encoding="utf-8")
+    copied = damaged_dir.with_name("0123456789ab")  # copied by hand: its links would lie
+    copied.mkdir()
+    (copied / "design.json").write_bytes((first_dir / "design.json").read_bytes())
+    (damaged_dir.parent / "stray.txt").write_text("x", encoding="utf-8")
+
+    assert _listed(client) == [second, first]
+    job = _live_job(client, second)
+    designs = client.get("/api/designs").json()["designs"]
+    assert [d["live_job_id"] for d in designs] == [job.job_id, None]
+    assert [d["incomplete"] for d in designs] == [True, False]
+    # an older record still opens, without what it never recorded
+    older = client.get(f"/api/designs/{old}").json()
+    assert older["created_at"] is None and older["for_character"] is None
+
+
+def test_incomplete_is_what_a_rerun_would_still_make(tmp_path):
+    record, directory = _start(tmp_path, takes=2)
+    assert is_incomplete(record)
+    run_design(directory, engine=Designer(), validator=Checker((False, True)), gpu=Gpu())
+    assert not is_incomplete(load_record(directory))
+    # both asked-for takes were flagged, and the run stopped before trying another
+    flagged = load_record(directory)
+    for take in flagged.takes:
+        take.ok = False
+    assert is_incomplete(flagged)
+    flagged.takes = [flagged.takes[0].model_copy(update={"take": k + 1}) for k in range(MAX_TAKES)]
+    assert not is_incomplete(flagged)
+
+
+def test_api_resume_makes_only_the_missing_takes(client):
+    design_id, directory = _made(client)
+    record = load_record(directory)
+    record.takes = record.takes[:1]
+    (directory / "design.json").write_text(record.model_dump_json(), encoding="utf-8")
+
+    resp = client.post(f"/api/designs/{design_id}/resume")
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert resp.headers["location"] == f"/api/designs/{design_id}"
+    assert body["design"]["live_job_id"] == body["job"]["job_id"]
+    assert body["job"]["kind"] == "design"
+    job = _wait_terminal(client, body["job"]["job_id"])
+    assert job.state is JobState.SUCCEEDED, job.error
+    assert len(client.designer.designs) == 2
+    design = client.get(f"/api/designs/{design_id}").json()
+    assert [t["take"] for t in design["takes"]] == [1, 2, 3] and not design["incomplete"]
+
+    assert _refused(client.post(f"/api/designs/{design_id}/resume")) == (409, "conflict")
+
+
+def test_api_resume_refuses_while_a_job_is_live(client, monkeypatch):
+    design_id, _directory = _made(client, takes=0)
+    _live_job(client, design_id)
+    url = f"/api/designs/{design_id}/resume"
+    assert _refused(client.post(url)) == (409, "conflict")
+    # two requests at once: looked up under the mutex a job is queued under, so there is no gap
+    from seiyuu.api.routes import design as route
+
+    held = []
+    real = route._live_jobs
+
+    def watched(*args):
+        held.append(client.app.state.enqueue_mutex.locked())
+        return real(*args)
+
+    monkeypatch.setattr(route, "_live_jobs", watched)
+    assert _refused(client.post(url)) == (409, "conflict") and held == [True]
+
+
+def test_api_discard_an_unfinished_design(client):
+    design_id, directory = _made(client)
+    resp = client.delete(f"/api/designs/{design_id}")
+    assert resp.status_code == 204 and resp.content == b""
+    assert not directory.exists() and _listed(client) == []
+    assert client.delete(f"/api/designs/{design_id}").status_code == 404
+    assert client.get(f"/api/designs/{design_id}").status_code == 404
+
+
+def test_api_discard_refusals(client):
+    live, live_dir = _made(client, takes=0)
+    _live_job(client, live)
+    kept, kept_dir = _made(client)
+    keep_take(kept_dir, 1, library=VoiceLibrary(client.app.state.settings.voices_dir))
+    cast, cast_dir = _made(client, origin="cast")
+    old, old_dir = _made(client)
+    _edit(old_dir, origin=None)
+    for design_id in (live, kept, cast, old):
+        assert _refused(client.delete(f"/api/designs/{design_id}")) == (409, "conflict")
+    assert all(d.is_dir() for d in (live_dir, kept_dir, cast_dir, old_dir))
+
+
+def test_api_a_discarded_design_with_a_file_left_over_is_gone(client):
+    design_id, directory = _made(client)
+    (directory / "design.json").unlink()  # a take was open in a player when it was discarded
+    assert client.get(f"/api/designs/{design_id}").status_code == 404
+    assert client.post(f"/api/designs/{design_id}/resume").status_code == 404
+    assert client.delete(f"/api/designs/{design_id}").status_code == 404
+    assert _listed(client) == []
+
+
+@pytest.mark.parametrize("bad", ["000000000000", "ABCDEF123456", "%2E%2E", "..%2Fvoices", "x"])
+def test_api_resume_and_discard_unknown_ids_are_404(client, bad):
+    _made(client)
+    assert client.post(f"/api/designs/{bad}/resume").status_code == 404
+    assert client.delete(f"/api/designs/{bad}").status_code == 404
+
+
+def test_a_take_kept_while_later_ones_are_made_stays_kept(tmp_path):
+    """The job holds the record for minutes; saving its next take must not undo a keep."""
+    _record, directory = _start(tmp_path / "data")
+    kept: list[str] = []
+
+    class KeepsTheFirstMidRun(Checker):
+        def validate(self, path, text):
+            if self.calls == 1:  # take 1 is saved, take 2 is being checked
+                meta = keep_take(directory, 1, library=VoiceLibrary(tmp_path / "voices"))
+                kept.append(meta.voice_id)
+            return super().validate(path, text)
+
+    returned = run_design(directory, engine=Designer(), validator=KeepsTheFirstMidRun(), gpu=Gpu())
+
+    assert load_record(directory).kept == {1: kept[0]}
+    assert returned.kept == {1: kept[0]}
+    assert [t.take for t in load_record(directory).takes] == [1, 2, 3]
+
+
+def test_a_take_made_while_another_is_being_kept_is_not_lost(tmp_path):
+    _record, directory = _start(tmp_path / "data")
+    run_design(directory, engine=Designer(), validator=Checker(), gpu=Gpu())
+    full = load_record(directory)
+    save_record(directory, full.model_copy(update={"takes": full.takes[:1]}))
+
+    class SlowLibrary(VoiceLibrary):
+        def save(self, meta):
+            save_record(directory, full)  # the job finishes takes 2 and 3 meanwhile
+            return super().save(meta)
+
+    meta = keep_take(directory, 1, library=SlowLibrary(tmp_path / "voices"))
+    after = load_record(directory)
+    assert [t.take for t in after.takes] == [1, 2, 3] and after.kept == {1: meta.voice_id}
+
+
+def test_an_existing_record_is_only_saved_under_its_lock(tmp_path, monkeypatch):
+    from seiyuu.services import voice_design as service
+
+    _record, directory = _start(tmp_path / "data")
+    held = []
+    real = service.save_record
+
+    def watched(*args):
+        held.append(service._RECORD_LOCK.locked())
+        real(*args)
+
+    monkeypatch.setattr(service, "save_record", watched)
+    run_design(directory, engine=Designer(), validator=Checker(), gpu=Gpu())
+    keep_take(directory, 1, library=VoiceLibrary(tmp_path / "voices"))
+    assert held == [True] * 4
+
+
+def test_api_a_design_discarded_just_before_a_resume_is_queued_stays_gone(client, monkeypatch):
+    from seiyuu.api.routes import design as route
+
+    design_id, _directory = _made(client, takes=0)
+    real = route.enqueue_job
+
+    def after_a_discard(**kw):
+        assert client.delete(f"/api/designs/{design_id}").status_code == 204
+        return real(**kw)
+
+    monkeypatch.setattr(route, "enqueue_job", after_a_discard)
+    assert _refused(client.post(f"/api/designs/{design_id}/resume")) == (404, "not_found")
+    assert client.app.state.store.list_jobs(book_id=f"design:{design_id}") == []
+
+
+def test_api_a_discard_holds_both_locks_and_beats_a_file_in_use(client, monkeypatch):
+    from seiyuu.api.routes import design as route
+
+    design_id, directory = _made(client)
+    held = []
+    real = route.discard_design
+
+    def watched(target):
+        state = client.app.state
+        held.append((state.enqueue_mutex.locked(), state.voices_mutex.locked()))
+        real(target)
+
+    monkeypatch.setattr(route, "discard_design", watched)
+    monkeypatch.setattr("seiyuu.services.voice_design.shutil.rmtree", lambda *_a, **_k: None)
+    assert client.delete(f"/api/designs/{design_id}").status_code == 204
+    assert held == [(True, True)]
+    assert (directory / "take1.wav").is_file()  # a player still had it open
+    assert client.get(f"/api/designs/{design_id}").status_code == 404
+    assert _listed(client) == []

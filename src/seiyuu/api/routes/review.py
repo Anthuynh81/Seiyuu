@@ -21,6 +21,7 @@ from seiyuu.api.schemas import (
     AssignmentDraftRequest,
     AssignmentDraftResponse,
     AssignmentWrite,
+    CastOneRequest,
     EditRequest,
     MergeRequest,
     ReassignRequest,
@@ -46,7 +47,7 @@ from seiyuu.services import (
     undo_edit,
 )
 from seiyuu.services.assignment import CAST_LOCK
-from seiyuu.services.cast_plan import note_saved_cast
+from seiyuu.services.cast_plan import NARRATOR_ROW, note_saved_cast
 from seiyuu.services.llm_advisory import resolve_advisory, run_cast_hints
 from seiyuu.settings import Settings
 from seiyuu.voices import AssignmentStage, VoiceAssignment, VoiceLibrary, VoiceLibraryError
@@ -184,6 +185,9 @@ def _kept_cast(
     folded in (``keep_existing``, the default). No saved assignment = nothing to keep; a
     corrupt one is a 500 corrupt_artifact (same mapping as GET /assignment), never silently
     treated as absent — that would quietly discard the picks this flag exists to protect."""
+    for voice_id in (body.narrator_voice_id, body.thought_voice_id, *body.overrides.values()):
+        if voice_id and ("/" in voice_id or "\\" in voice_id):  # e.g. an unsaved clone draft
+            raise ApiError(422, "invalid", f"{voice_id!r} is not a library voice")
     existing = None
     if body.keep_existing:
         try:
@@ -201,6 +205,14 @@ def _kept_cast(
         thought_voice_id=body.thought_voice_id,
         overrides=body.overrides,
     )
+
+
+def _check_voice(library: VoiceLibrary, voice_id: str) -> None:
+    """422 unless ``voice_id`` is a voice a character can be cast with."""
+    try:
+        library.load(voice_id)
+    except VoiceLibraryError as exc:
+        raise ApiError(422, "invalid", str(exc)) from exc
 
 
 def _existing_voice_ids(cfg: Settings) -> set[str]:
@@ -376,10 +388,7 @@ def write_assignment(
         if body.thought_voice_id is not None:
             voice_ids.add(body.thought_voice_id)
         for voice_id in sorted(voice_ids):
-            try:
-                library.load(voice_id)
-            except VoiceLibraryError as exc:
-                raise ApiError(422, "invalid", str(exc)) from exc
+            _check_voice(library, voice_id)
         assignment = VoiceAssignment(
             book_id=book_id,
             stage=AssignmentStage(body.stage),
@@ -391,4 +400,50 @@ def write_assignment(
             cast_before = _saved_cast(cfg, book_id)
             save_assignment(assignment, cfg.output_dir)
     _note_picks(request, cfg, cast_before, assignment, by_user=True)
+    return assignment
+
+
+@router.post("/books/{book_id}/assignment/cast", response_model=VoiceAssignment)
+def cast_one(
+    book_id: str,
+    body: CastOneRequest,
+    request: Request,
+    cfg: SettingsDep,
+    store: StoreDep,
+) -> VoiceAssignment:
+    """Cast ONE character in the saved assignment and leave everyone else exactly as they are.
+    For a voice made for that character: the page making it need not know the whole cast."""
+    status = status_or_404(cfg, book_id)
+    report, _warnings = effective_report(cfg, book_id, status)
+    guard_render_active(store, book_id)
+    narrator = body.character_id == NARRATOR_ROW
+    if not narrator and body.character_id not in {c.id for c in report.registry.characters}:
+        # its own code: merged away or found again under another id, so trying again can't help
+        raise ApiError(
+            422, "unknown_character", f"unknown character in this attribution: {body.character_id}"
+        )
+
+    with _voices_mutex(request):  # as the PUT: the voice can't be deleted before the write
+        _check_voice(VoiceLibrary(cfg.voices_dir), body.voice_id)
+        with CAST_LOCK:  # read under the lock: another save must not be written over
+            try:
+                before = load_existing_assignment(cfg.output_dir, book_id)
+            except (OSError, ValueError) as exc:
+                raise ApiError(
+                    500,
+                    "corrupt_artifact",
+                    f"corrupt assignment under {cfg.output_dir / book_id}: {exc}",
+                ) from exc
+            if before is None:
+                raise ApiError(
+                    409, "not_cast", f"book {book_id!r} has no saved cast yet; cast it first"
+                )
+            change = (
+                {"narrator_voice_id": body.voice_id}
+                if narrator
+                else {"assignments": {**before.assignments, body.character_id: body.voice_id}}
+            )
+            assignment = before.model_copy(update=change)
+            save_assignment(assignment, cfg.output_dir)
+    _note_picks(request, cfg, before, assignment, by_user=True)
     return assignment

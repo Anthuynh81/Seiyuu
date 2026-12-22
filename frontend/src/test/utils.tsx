@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 import { createContext, type ReactElement, type ReactNode, useContext } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { vi } from "vitest";
@@ -44,6 +44,10 @@ export function renderWithProviders(
   }
   return { queryClient, router, ...render(ui, { wrapper: Wrapper }) };
 }
+
+/** A dialog ignores its footer for a moment after a step change (components/Dialog.tsx), so a
+    double click can't reach the next step's button. Wait that out before pressing one. */
+export const waitOutDoubleClick = () => act(() => new Promise<void>((r) => setTimeout(r, 380)));
 
 // -- fetch route mock ------------------------------------------------------------------------
 
@@ -109,7 +113,8 @@ export interface MockApi {
 
 /** Install a route-table fetch mock (via vi.stubGlobal, so vi.unstubAllGlobals or the next
     mockApi() replaces it cleanly). GET /api/jobs (any query) is pre-registered to `{jobs: []}`
-    because nearly every screen mounts the live-jobs poll; override it when a test needs jobs. */
+    because nearly every screen mounts the live-jobs poll; override it when a test needs jobs.
+    GET /api/designs likewise answers "nothing unfinished". */
 export function mockApi(): MockApi {
   const routes: RouteEntry[] = [];
   const calls: RecordedCall[] = [];
@@ -149,6 +154,7 @@ export function mockApi(): MockApi {
   };
 
   server.get("/api/jobs", { jobs: [] });
+  server.get("/api/designs", { designs: [] });
 
   const fetchMock = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;

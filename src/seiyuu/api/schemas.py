@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 from seiyuu.attribute.models import AttributionReport, EmotionVerdict
 from seiyuu.repository import BookStatus, Job
 from seiyuu.services.cast_plan import CastPlan, RowUpdate
+from seiyuu.services.voice_design import DesignFor
 from seiyuu.services.voices import VoiceReference
 from seiyuu.validate import SegmentWords
 from seiyuu.voices import VoiceAssignment, VoiceMeta
@@ -400,6 +401,15 @@ class AssignmentWrite(BaseModel):
     thought_voice_id: str | None = None
 
 
+class CastOneRequest(BaseModel):
+    """POST /books/{id}/assignment/cast: one character's voice (``__narrator__`` = the
+    narrator's). Everyone else keeps theirs."""
+
+    model_config = {"extra": "forbid"}
+    character_id: str = Field(min_length=1)
+    voice_id: str = Field(min_length=1)
+
+
 # -- money + render (scoping doc sections 4-5) --------------------------------------------
 
 
@@ -585,6 +595,23 @@ class ClonedVoiceOut(VoiceOut):
     clone_note: str | None = None
 
 
+class CloneDraftOut(BaseModel):
+    """POST /voices/clone/drafts: a clone to listen to before saving it. ``transcript`` is what
+    the clip was taken to say (null: cloned from the sound alone)."""
+
+    draft_id: str
+    name: str
+    engine: str
+    transcript: str | None = None
+    clone_note: str | None = None
+    sample_url: str | None = None  # null until a sample was made
+
+
+class CloneDraftSave(BaseModel):
+    model_config = {"extra": "forbid"}
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+
+
 class DesignCreate(BaseModel):
     """POST /designs: describe a voice; Qwen3-TTS VoiceDesign speaks ``sample_text`` (or a
     neutral default line) in ``takes`` different takes to choose from."""
@@ -594,6 +621,7 @@ class DesignCreate(BaseModel):
     description: str = Field(min_length=3, max_length=500)
     sample_text: str | None = Field(default=None, max_length=400)
     takes: int = Field(default=3, ge=1, le=5)
+    for_character: DesignFor | None = None  # who it is for, kept with the design
 
 
 class DesignTakeOut(BaseModel):
@@ -616,6 +644,14 @@ class DesignOut(BaseModel):
     takes_requested: int
     takes: list[DesignTakeOut]
     recommended: int | None = None
+    created_at: datetime | None = None  # null on designs from before it was recorded
+    for_character: DesignFor | None = None
+    live_job_id: str | None = None  # the queued/running job making its takes
+    incomplete: bool  # takes are missing: POST /designs/{id}/resume makes them
+
+
+class DesignsOut(BaseModel):
+    designs: list[DesignOut]
 
 
 class DesignStartedOut(BaseModel):

@@ -64,6 +64,24 @@ export function rowFacts(row: PlanRow): string {
   return [row.age, row.gender, lines].filter(Boolean).join(" · ");
 }
 
+const AGE_WORDS: Record<string, string> = {
+  child: "Child",
+  teen: "Teenage",
+  "young adult": "Young adult",
+  adult: "Adult",
+  "older adult": "Middle-aged",
+  elderly: "Elderly",
+};
+
+/** What to ask for when making a voice for a row: its age and gender first, then how it
+    sounds. The same words the design-cast job uses (services/cast_design.py design_prompt). */
+export function voiceBrief(row: PlanRow): string {
+  const gender = row.gender === "male" || row.gender === "female" ? row.gender : "";
+  const lead = [AGE_WORDS[row.age ?? ""] ?? "", gender].filter(Boolean).join(" ");
+  if (!lead) return row.description.trim();
+  return `${lead[0].toUpperCase()}${lead.slice(1)} voice. ${row.description}`.trim();
+}
+
 /** The render's first-person test: the narrator's voice is also a character's voice. */
 export function narratorSharesVoice(assignment: VoiceAssignment): boolean {
   return Object.values(assignment.assignments).includes(assignment.narrator_voice_id);

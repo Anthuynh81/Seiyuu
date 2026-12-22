@@ -15,6 +15,7 @@ import {
   rowsToCast,
   rowsToDesign,
   shareTargets,
+  voiceBrief,
 } from "./castPlan";
 import { CastPlanPanel } from "./CastPlanPanel";
 
@@ -288,6 +289,10 @@ describe("CastPlanPanel", () => {
       text: "Could you tell me more?",
       takes_requested: 2,
       recommended: 1,
+      created_at: null,
+      for_character: null,
+      live_job_id: null,
+      incomplete: false,
       takes: [1, 2].map((k) => ({
         take: k,
         seconds: 7,
@@ -378,5 +383,14 @@ describe("rowsToCast", () => {
     expect(screen.getByText(/Save your casting first/)).toBeInTheDocument();
     await user.click(use);
     await waitFor(() => expect(server.lastCall("POST", "/design")).toBeDefined());
+  });
+});
+
+describe("voiceBrief", () => {
+  it("leads with a known age and gender, as the design-cast job does", () => {
+    expect(voiceBrief(row({}))).toBe("Young adult male voice. A clear, composed young male voice.");
+    expect(voiceBrief(row({ age: "older adult", gender: null }))).toBe("Middle-aged voice. A clear, composed young male voice.");
+    expect(voiceBrief(row({ age: null, gender: "female" }))).toBe("Female voice. A clear, composed young male voice.");
+    expect(voiceBrief(row({ age: null, gender: "unknown", description: "Hoarse." }))).toBe("Hoarse.");
   });
 });

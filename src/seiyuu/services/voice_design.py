@@ -14,7 +14,9 @@ batch script ``scripts/design_voices.py``:
    synthetic voice with no real person behind it, bound to the clip's hash like any clone.
 
 A design lives in ``{data_dir}/designs/{design_id}/`` (``design.json`` + ``take{k}.wav``) until
-it is deleted; keeping a take copies it into the library, so the two never share a file.
+it is deleted; keeping a take copies it into the library, so the two never share a file. One the
+user started and kept nothing from yet is UNFINISHED: it is listed so it can be picked up again
+(its missing takes made, a take kept) or discarded.
 """
 
 import hashlib
@@ -22,12 +24,14 @@ import os
 import re
 import secrets
 import shutil
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from seiyuu.repository import atomic_write_text
 from seiyuu.services.clone_transcript import (
@@ -63,6 +67,9 @@ DEFAULT_SAMPLE_TEXT = (
 )
 RECORD_NAME = "design.json"
 DESIGN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+# Held around every read-change-write of a record that exists: a take can be kept while the job
+# is still making the others, and neither may write over what the other just saved.
+_RECORD_LOCK = threading.Lock()
 
 
 def design_engine(cfg: Any) -> str:
@@ -147,6 +154,15 @@ class DesignTake(BaseModel):
     in_pace: bool
 
 
+class DesignFor(BaseModel):
+    """The character a design was started for, so a reopened one can still be cast on them."""
+
+    model_config = {"extra": "forbid"}
+    book_id: str = Field(min_length=1)
+    character_id: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=80)
+
+
 class DesignRecord(BaseModel):
     """``design.json``: what was asked, the takes so far, and which one is recommended."""
 
@@ -159,6 +175,10 @@ class DesignRecord(BaseModel):
     takes: list[DesignTake] = []
     recommended: int | None = None
     kept: dict[int, str] = {}  # take -> voice_id it became
+    # Who started it: only "user" designs are ever listed. None on records from before this.
+    origin: Literal["user", "cast"] | None = None
+    created_at: AwareDatetime | None = None
+    for_character: DesignFor | None = None
 
 
 def new_design_id() -> str:
@@ -195,6 +215,8 @@ def start_design(
     text: str,
     takes: int,
     designer: str = DESIGN_ENGINE,
+    origin: Literal["user", "cast"] = "user",
+    for_character: DesignFor | None = None,
 ) -> DesignRecord:
     """Write the request as a fresh design (no takes yet) and return it."""
     if designer not in SOURCES:
@@ -211,9 +233,46 @@ def start_design(
         text=text.strip(),
         designer=designer,
         takes_requested=takes,
+        origin=origin,
+        created_at=datetime.now(UTC),
+        for_character=for_character,
     )
     save_record(design_dir(data_dir, design_id), record)
     return record
+
+
+def is_incomplete(record: DesignRecord) -> bool:
+    """Whether :func:`run_design` would still make a take: fewer than asked for, or none that
+    passed the speech check with takes left to try."""
+    made = len(record.takes)
+    return made < record.takes_requested or (
+        made < MAX_TAKES and not any(t.ok for t in record.takes)
+    )
+
+
+def unfinished_designs(data_dir: Path) -> list[DesignRecord]:
+    """The designs the user started and kept nothing from yet, newest first. A record that
+    cannot be read is skipped: one damaged file must not hide the rest."""
+    root = Path(data_dir) / "designs"
+    if not root.is_dir():
+        return []
+    found: list[DesignRecord] = []
+    for directory in root.iterdir():
+        try:
+            record = load_record(directory)
+        except (ServiceError, OSError, ValueError):  # ValueError covers pydantic's
+            continue
+        if record.design_id == directory.name and record.origin == "user" and not record.kept:
+            found.append(record)
+    found.sort(key=lambda r: r.created_at.timestamp() if r.created_at else 0.0, reverse=True)
+    return found
+
+
+def discard_design(directory: Path) -> None:
+    """Delete a design and its takes. The record goes first: a take still open in a player can
+    hold its file on Windows, and the design must be gone all the same."""
+    (directory / RECORD_NAME).unlink(missing_ok=True)
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 def run_design(
@@ -286,7 +345,9 @@ def run_design(
             record.recommended = pick_best(
                 [_as_score(directory, record, t) for t in record.takes]
             ).take
-            save_record(directory, record)
+            with _RECORD_LOCK:
+                record.kept = load_record(directory).kept  # a take kept since the last save
+                save_record(directory, record)
     finally:
         if acquired and release:
             gpu.free_all()
@@ -365,6 +426,8 @@ def keep_take(
         settings=settings,
     )
     library.save(meta)
-    record.kept[take] = vid
-    save_record(directory, record)
+    with _RECORD_LOCK:
+        record = load_record(directory)  # the job may have added takes since the read above
+        record.kept[take] = vid
+        save_record(directory, record)
     return meta

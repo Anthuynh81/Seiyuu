@@ -1,4 +1,4 @@
-import type { BookCard, EngineInfo, JobOut, SystemProbeOut } from "../api/types";
+import type { BookCard, DesignOut, DesignTakeOut, EngineInfo, JobOut, SystemProbeOut, VoiceOut } from "../api/types";
 
 /** Typed factories for the shapes most tests share. Only the widely-reused ones live here —
     screen-specific payloads belong next to the screen's test, built from api/types. */
@@ -70,6 +70,58 @@ export function makeEngine(overrides: Partial<EngineInfo> = {}): EngineInfo {
     supports_cloning: false,
     weights_cached: true,
     resident: false,
+    ...overrides,
+  };
+}
+
+export function makeTake(take: number, overrides: Partial<DesignTakeOut> = {}): DesignTakeOut {
+  return {
+    take,
+    seconds: 8,
+    wpm: 175,
+    in_pace: true,
+    ok: true,
+    score: 0.98,
+    reason: null,
+    audio_url: `/api/designs/0123456789ab/takes/${take}.wav`,
+    kept_voice_id: null,
+    ...overrides,
+  };
+}
+
+/** A described voice whose three takes are made and none kept. */
+export function makeDesign(overrides: Partial<DesignOut> = {}): DesignOut {
+  return {
+    design_id: "0123456789ab",
+    name: "Old janitor",
+    description: "A gruff man in his sixties",
+    text: "I didn't expect to find anyone here.",
+    takes_requested: 3,
+    takes: [makeTake(1), makeTake(2), makeTake(3)],
+    recommended: 2,
+    created_at: "2026-12-21T10:00:00Z",
+    for_character: null,
+    live_job_id: null,
+    incomplete: false,
+    ...overrides,
+  };
+}
+
+export function makeVoice(overrides: Partial<VoiceOut> = {}): VoiceOut {
+  return {
+    voice_id: "v1",
+    name: "Narrator",
+    kind: "cloned",
+    engine: "breeze",
+    preset_id: null,
+    blend: null,
+    reference_audio: "reference.wav",
+    seed: 1234,
+    consent_attested: true,
+    consent: null,
+    tags: [],
+    created_at: "2026-12-21T10:00:00Z",
+    has_audition: false,
     ...overrides,
   };
 }

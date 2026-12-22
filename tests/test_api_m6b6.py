@@ -785,7 +785,18 @@ def test_route_surface_is_complete() -> None:
     # for the Local AI Sandbox: say any text in a voice (nothing kept), and free the card
     assert ("/api/voices/{voice_id}/speak", "POST") in paths
     assert ("/api/system/free-gpu", "POST") in paths
-    assert len(paths) == 77
+    # the New voice window: unfinished designs, clones heard before they are saved, and
+    # casting the finished voice on one character
+    assert ("/api/designs", "GET") in paths
+    assert ("/api/designs/{design_id}/resume", "POST") in paths
+    assert ("/api/designs/{design_id}", "DELETE") in paths
+    assert ("/api/voices/clone/drafts", "POST") in paths
+    assert ("/api/voices/clone/drafts/{draft_id}", "DELETE") in paths
+    assert ("/api/voices/clone/drafts/{draft_id}/sample", "POST") in paths
+    assert ("/api/voices/clone/drafts/{draft_id}/sample.wav", "GET") in paths
+    assert ("/api/voices/clone/drafts/{draft_id}/save", "POST") in paths
+    assert ("/api/books/{book_id}/assignment/cast", "POST") in paths
+    assert len(paths) == 86
 
 
 def test_assemble_and_master_routes(client, monkeypatch) -> None:

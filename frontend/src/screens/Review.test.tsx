@@ -15,9 +15,9 @@ import type {
   VoiceOut,
 } from "../api/types";
 import { usePlayer } from "../app/usePlayer";
-import { makeBook, makeJob } from "../test/fixtures";
+import { makeBook, makeDesign, makeJob } from "../test/fixtures";
 import type { MockApi } from "../test/utils";
-import { errorResponse, jsonResponse, mockApi, renderWithProviders } from "../test/utils";
+import { errorResponse, jsonResponse, mockApi, renderWithProviders, waitOutDoubleClick } from "../test/utils";
 import { Review } from "./Review";
 
 /* ------------------------------------------------------------------ fixtures */
@@ -1103,6 +1103,7 @@ describe("Review cast reset", () => {
 function setupHear(): MockApi {
   const server = setupReview();
   server.get("/api/books/b1/assignment", ASSIGNMENT);
+  server.error("GET", "/api/books/b1/cast-plan", 404, "not_found", "no cast plan yet");
   return server;
 }
 
@@ -1423,7 +1424,7 @@ describe("Review: hear a voice where you cast it", () => {
     expect(bodyOf(auditionPosts(server)[0])).toEqual({ confirm_paid: false, text: '"Hello there," she said.' });
   });
 
-  it("+ new voice for Alice opens Add voice over Review, prefilled, and keeps the unsaved casting", async () => {
+  it("+ new voice for Alice, quick draft: opens Add voice prefilled, and keeps the unsaved casting", async () => {
     const user = userEvent.setup();
     let voices = [voice("v-narr", "Narrator"), voice("v-alice", "auto:Alice"), voice("v-bob", "auto:Bob")];
     const server = setupHear();
@@ -1451,6 +1452,8 @@ describe("Review: hear a voice where you cast it", () => {
       within(await screen.findByRole("listbox")).getByRole("option", { name: "+ new voice for Alice" }),
     );
 
+    // the New voice window; its quiet link swaps to the recipe dialog
+    await user.click(await screen.findByRole("button", { name: "Quick draft (Kokoro)…" }));
     const dialog = await screen.findByRole("dialog", { name: "New voice for Alice" });
     expect(within(dialog).getByPlaceholderText("Narrator")).toHaveValue("Alice");
     await user.click(within(dialog).getByRole("button", { name: "add voice" }));
@@ -2788,5 +2791,172 @@ describe("Review: unsaved casting", () => {
     await picker(/^saved ✓$/);
     const row = screen.getByRole("row", { name: /Alice/ });
     expect(within(row).getByRole("button", { name: /auto:Bob · kokoro/ })).toBeInTheDocument();
+  });
+});
+
+/* -------------------------------------------------- a new voice, made and cast from a row */
+
+describe("Review: new voice for a character", () => {
+  /** Three takes of a voice for `characterId`, and a server that saves the cast it is told. */
+  async function openFor(characterId: string, name: string, { rendered = false } = {}) {
+    const user = userEvent.setup();
+    const server = setupReview();
+    if (rendered) {
+      const detail = detailFor("b1", "Attributed One");
+      server.get("/api/books/b1", { ...detail, status: { ...detail.status, rendered: true } });
+    }
+    let current: VoiceAssignment = ASSIGNMENT;
+    let voices = [voice("v-narr", "Narrator"), voice("v-alice", "auto:Alice"), voice("v-bob", "auto:Bob")];
+    const design = makeDesign({ name: "Sable", for_character: { book_id: "b1", character_id: characterId, name } });
+    server
+      .on("GET", "/api/voices", () => ({ voices, unreadable: [] }))
+      .on("GET", "/api/books/b1/assignment", () => current)
+      .error("GET", "/api/books/b1/cast-plan", 404, "not_found", "no cast plan yet")
+      .post("/api/designs", { design, job: makeJob({ job_id: "job-d", kind: "design", state: "succeeded", is_terminal: true }) }, 202)
+      .get("/api/jobs/job-d", makeJob({ job_id: "job-d", kind: "design", state: "succeeded", is_terminal: true }))
+      .get("/api/designs/0123456789ab", design)
+      .on("POST", "/api/designs/0123456789ab/keep", () => {
+        voices = [...voices, voice("v-new", "Sable")];
+        return jsonResponse(voice("v-new", "Sable"), 201);
+      })
+      .on("POST", "/api/books/b1/assignment/cast", (_u, init) => {
+        const { character_id, voice_id } = JSON.parse(String(init?.body)) as Record<string, string>;
+        current =
+          character_id === "__narrator__"
+            ? { ...current, narrator_voice_id: voice_id }
+            : { ...current, assignments: { ...current.assignments, [character_id]: voice_id } };
+        return current;
+      });
+    const view = renderWithProviders(<Review />, { route: "/review?book=b1" });
+    return { user, server, ...view };
+  }
+  const row = (name: RegExp) => screen.findByRole("row", { name });
+  type User = ReturnType<typeof userEvent.setup>;
+  const pick = async (user: User, who: RegExp, option: string) => {
+    await user.click(within(await row(who)).getByRole("button", { name: /· kokoro/ }));
+    await user.click(within(await screen.findByRole("listbox")).getByRole("option", { name: option }));
+  };
+  /** Through the window: describe, then keep take 1. */
+  const makeAndKeep = async (user: User) => {
+    await user.type(await screen.findByLabelText("describe the voice"), "Dark and slow");
+    await user.click(screen.getByRole("button", { name: "make 3 takes" }));
+    await screen.findByRole("listitem", { name: "take 1" });
+    await waitOutDoubleClick();
+    await user.click(within(screen.getByRole("listitem", { name: "take 1" })).getByRole("button", { name: "keep this one" }));
+  };
+
+  it("keeps and casts it, over an unsaved pick, leaving every other unsaved change alone", async () => {
+    const { user, server } = await openFor("alice", "Alice", { rendered: true });
+    await pick(user, /^Alice/, "auto:Bob · kokoro"); // an unsaved pick for the same character
+    await pick(user, /^Bob/, "Narrator · kokoro"); // and one for another
+    await pick(user, /^Alice/, "+ new voice for Alice");
+    await makeAndKeep(user);
+
+    expect(await screen.findByText("Sable is now Alice's voice.")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(server.jsonBodyOf("POST", "/assignment/cast")).toEqual({ character_id: "alice", voice_id: "v-new" });
+    expect(within(await row(/^Alice/)).getByRole("button", { name: /^Sable · kokoro/ })).toBeInTheDocument();
+    expect(within(await row(/^Bob/)).getByRole("button", { name: /^Narrator · kokoro/ })).toBeInTheDocument();
+    // Bob's pick is still the only thing to save
+    const save = screen.getByRole("button", { name: "save casting" });
+    server.put("/api/books/b1/assignment", ASSIGNMENT);
+    await user.click(save);
+    await waitFor(() => expect(server.lastCall("PUT", "/assignment")).toBeDefined());
+    expect(server.jsonBodyOf("PUT", "/assignment")).toMatchObject({ assignments: { alice: "v-new", bob: "v-narr" } });
+  });
+
+  it("the row shows the new voice at once, even while a busy server is slow to list it", async () => {
+    const { user, server } = await openFor("alice", "Alice");
+    await pick(user, /^Alice/, "+ new voice for Alice");
+    server.on("GET", "/api/voices", () => new Promise<Response>(() => {})); // no answer from here on
+    await makeAndKeep(user);
+    expect(await screen.findByText("Sable is now Alice's voice.")).toBeInTheDocument();
+    expect(within(await row(/^Alice/)).getByRole("button", { name: /^Sable · kokoro/ })).toBeInTheDocument();
+  });
+
+  it("the saved recording is called stale, and the line goes once another voice is picked", async () => {
+    const { user } = await openFor("alice", "Alice", { rendered: true });
+    await pick(user, /^Alice/, "+ new voice for Alice");
+    await makeAndKeep(user);
+    expect(await screen.findByText("Sable is now Alice's voice.")).toBeInTheDocument();
+    expect(await screen.findByText("audio is stale")).toBeInTheDocument();
+    await pick(user, /^Alice/, "auto:Bob · kokoro");
+    expect(screen.queryByText("Sable is now Alice's voice.")).not.toBeInTheDocument();
+  });
+
+  it("the narration row offers one for the narrator", async () => {
+    const { user, server } = await openFor("__narrator__", "Narrator");
+    await screen.findByRole("row", { name: /^Alice/ });
+    await pick(user, /^Narration/, "+ new voice for the narrator");
+    expect(await screen.findByRole("dialog", { name: "New voice for the narrator" })).toBeInTheDocument();
+    await makeAndKeep(user);
+    expect(await screen.findByText("Sable is now the narrator's voice.")).toBeInTheDocument();
+    const started = server.calls.find((c) => c.method === "POST" && c.url === "/api/designs");
+    expect(JSON.parse(started?.body as string)).toMatchObject({
+      for_character: { book_id: "b1", character_id: "__narrator__", name: "Narrator" },
+    });
+    expect(server.jsonBodyOf("POST", "/assignment/cast")).toEqual({ character_id: "__narrator__", voice_id: "v-new" });
+    expect(within(await row(/^Narration/)).getByRole("button", { name: /^Sable · kokoro/ })).toBeInTheDocument();
+    expect(within(await row(/^Alice/)).getByRole("button", { name: /^auto:Alice/ })).toBeInTheDocument();
+  });
+
+  it("a quick draft for the narrator is an unsaved narrator pick, not a character's", async () => {
+    const { user, server } = await openFor("__narrator__", "Narrator");
+    server.post("/api/voices", voice("v-bob", "auto:Bob"), 201);
+    await screen.findByRole("row", { name: /^Alice/ });
+    await pick(user, /^Narration/, "+ new voice for the narrator");
+    await user.click(await screen.findByRole("button", { name: "Quick draft (Kokoro)…" }));
+    await user.click(await screen.findByRole("button", { name: "add voice" }));
+    await user.click(await screen.findByRole("button", { name: "save casting" }));
+    await waitFor(() => expect(server.lastCall("PUT", "/assignment")).toBeDefined());
+    expect(server.jsonBodyOf("PUT", "/assignment")).toMatchObject({
+      narrator_voice_id: "v-bob",
+      assignments: ASSIGNMENT.assignments,
+    });
+  });
+
+  it("starts from the book's own description of them", async () => {
+    const { user, server } = await openFor("alice", "Alice");
+    const planRow = {
+      character_id: "alice", name: "Alice", line_count: 9, gender: "female", age: "teen",
+      description: "A bright voice.", sample_lines: [], sample_index: 0, same_as: null,
+      keep_current: false, takes: 1, edited: false, drafted_by: "llm", design_id: null, voice_id: null,
+    };
+    server.get("/api/books/b1/cast-plan", {
+      book_id: "b1", provider_id: "local", model_id: "m", prompt_version: "v1", first_person: false,
+      protagonist_suggestion: null, narrator: { ...planRow, character_id: "__narrator__", name: "Narrator" },
+      rows: [planRow], notes: [], delivery: { enabled: false, inner_voice: "", narration: "", dialogue: "" },
+    });
+    await pick(user, /^Alice/, "+ new voice for Alice");
+    await waitFor(() =>
+      expect(screen.getByLabelText("describe the voice")).toHaveValue("Teenage female voice. A bright voice."),
+    );
+  });
+
+  it("a cast that is saved after the page moved to another book changes nothing there", async () => {
+    const { user, server, router, queryClient } = await openFor("alice", "Alice");
+    registerBook(server, "b2", "Second");
+    const other = { ...ASSIGNMENT, book_id: "b2", assignments: { alice: "v-bob", bob: "v-bob" } };
+    server.get("/api/books/b2/assignment", other);
+    let reply = () => {};
+    const waiting = new Promise<void>((r) => (reply = r));
+    server.on("POST", "/api/books/b1/assignment/cast", async () => {
+      await waiting;
+      return { ...ASSIGNMENT, assignments: { ...ASSIGNMENT.assignments, alice: "v-new" } };
+    });
+    await pick(user, /^Alice/, "+ new voice for Alice");
+    await makeAndKeep(user);
+    await screen.findByText(/Casting it for Alice/);
+    act(() => void router.navigate("/review?book=b2"));
+    await waitFor(() => expect(queryClient.getQueryData(["assignment", "b2"])).toEqual(other));
+    await act(async () => {
+      reply();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(within(await row(/^Alice/)).getByRole("button", { name: /^auto:Bob · kokoro/ })).toBeInTheDocument();
+    expect(screen.queryByText(/is now Alice's voice/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "saved ✓" })).toBeInTheDocument();
+    expect(server.calls.some((c) => c.url === "/api/books/b2/assignment/cast")).toBe(false);
   });
 });
