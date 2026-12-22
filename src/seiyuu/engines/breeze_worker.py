@@ -115,6 +115,14 @@ _CAP_MIN_FRAMES = 64
 SPLIT_OVER_CHARS = 800
 PIECE_GAP_SECONDS = 0.2
 
+# A word or short phrase said ten or more times in a row, as the text profile writes it ("Die,
+# Die, ..."). In one request Breeze loses its place in it, commas or not: 108 x "Die" gave about
+# 45 and then a minute of babble, 11 x "Magic Bunny Zone" gave 9 (GPU run, 2026-12-21). The
+# adapter speaks it in groups of CHANT_GROUP. This did not bump GEN_RECIPE: no line that had
+# been recorded by then matches the pattern, so no cached audio depends on it.
+CHANT_GROUP = 6
+_CHANT = re.compile(r"\b(\w+(?: \w+){0,2}?)(?:, \1\b){9,}")
+
 # Everything above decides what a line sounds like or where it is cut, so it is part of the
 # engine's model_version: bump GEN_RECIPE whenever max_frames_for, model_text, split_long_text
 # or a constant in this block changes (FAST_CONFIGS entries, MAX_SEQ_LEN, MAX_NEW_TOKENS,
@@ -214,6 +222,22 @@ def _fill(units: list[str], limit: int) -> list[str]:
     if current:
         pieces.append(current)
     return pieces
+
+
+def split_chants(text: str) -> list[str]:
+    """The line cut inside any long comma'd repeat ("Die, Die, Die, ..."), so no piece holds more
+    than CHANT_GROUP repeats of it. Every word is kept, in order; a line with no such repeat comes
+    back whole. Words before the repeat ride with its first group, words after it with its last."""
+    pieces: list[str] = []
+    start = 0
+    for run in _CHANT.finditer(text):
+        step = len(run.group(1)) + len(", ")
+        repeats = (len(run.group(0)) + len(", ")) // step
+        for n in range(CHANT_GROUP, repeats, CHANT_GROUP):
+            cut = run.start() + n * step
+            pieces.append(text[start:cut].rstrip())
+            start = cut
+    return [*pieces, text[start:]]
 
 
 def split_long_text(text: str, limit: int = SPLIT_OVER_CHARS) -> list[str]:
