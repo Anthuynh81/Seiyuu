@@ -45,6 +45,7 @@ from seiyuu.services import (
     suggest_assignment,
     undo_edit,
 )
+from seiyuu.services.cast_plan import note_saved_cast
 from seiyuu.services.llm_advisory import resolve_advisory, run_cast_hints
 from seiyuu.settings import Settings
 from seiyuu.voices import AssignmentStage, VoiceAssignment, VoiceLibrary, VoiceLibraryError
@@ -207,6 +208,23 @@ def _existing_voice_ids(cfg: Settings) -> set[str]:
     return {d.name for d in cfg.voices_dir.iterdir() if (d / "meta.json").is_file()}
 
 
+def _saved_cast(cfg: Settings, book_id: str) -> VoiceAssignment | None:
+    """The cast a save is about to replace; a damaged file counts as none (the save repairs it)."""
+    try:
+        return load_existing_assignment(cfg.output_dir, book_id)
+    except (OSError, ValueError):
+        return None
+
+
+def _note_picks(
+    request: Request, cfg: Settings, before: VoiceAssignment | None, assignment: VoiceAssignment
+) -> None:
+    """Mark new hand picks in the cast plan. Call it after the voices mutex is released: plan
+    writers take the enqueue mutex first."""
+    with request.app.state.enqueue_mutex:
+        note_saved_cast(cfg.output_dir, before, assignment)
+
+
 @router.post(
     "/books/{book_id}/assignment/draft", response_model=AssignmentDraftResponse, status_code=201
 )
@@ -259,8 +277,10 @@ def draft(
             )
         except (ServiceError, ValueError) as exc:  # unknown character/voice, exhausted pool
             raise ApiError(422, "invalid", str(exc)) from exc
+        cast_before = _saved_cast(cfg, book_id)
         save_assignment(assignment, cfg.output_dir)
         created = sorted(_existing_voice_ids(cfg) - before)
+    _note_picks(request, cfg, cast_before, assignment)
     return AssignmentDraftResponse(
         assignment=assignment, created_voice_ids=created, edit_warnings=warnings
     )
@@ -358,5 +378,7 @@ def write_assignment(
             assignments=body.assignments,
             thought_voice_id=body.thought_voice_id,
         )
+        cast_before = _saved_cast(cfg, book_id)
         save_assignment(assignment, cfg.output_dir)
+    _note_picks(request, cfg, cast_before, assignment)
     return assignment

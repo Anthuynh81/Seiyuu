@@ -23,6 +23,7 @@ import { MAX_INSTRUCTION_CHARS, NARRATOR_ROW } from "../../api/types";
 import { PlainError } from "../../components/PlainError";
 import { takeVerdict } from "../voices/helpers";
 import {
+  castVoice,
   designMinutes,
   narrationNote,
   oneLine,
@@ -30,9 +31,12 @@ import {
   rowFacts,
   rowName,
   rowStatus,
+  rowsToCast,
   rowsToDesign,
   shareTargets,
 } from "./castPlan";
+
+type TakeUsed = (rowIds: string[], now: VoiceAssignment) => void;
 
 const NO_SHARE = "__own__";
 
@@ -44,10 +48,16 @@ export function CastPlanPanel({
   bookId,
   onClose,
   assignment = null,
+  unsavedEdits = false,
+  onTakeUsed,
 }: {
   bookId: string;
   onClose: () => void;
   assignment?: VoiceAssignment | null;
+  /** the screen holds casting changes that are not saved yet */
+  unsavedEdits?: boolean;
+  /** a take was put to use: the rows it re-cast, and the saved cast after it */
+  onTakeUsed?: TakeUsed;
 }) {
   const plan = useCastPlan(bookId);
   const live = useLiveJobs();
@@ -73,6 +83,8 @@ export function CastPlanPanel({
           bookId={bookId}
           plan={plan.data}
           assignment={assignment}
+          unsavedEdits={unsavedEdits}
+          onTakeUsed={onTakeUsed}
           onRedescribe={() => describe.mutate()}
           onDesign={() => design.mutate()}
           busy={describe.isPending || design.isPending}
@@ -111,6 +123,8 @@ function PlanTable({
   bookId,
   plan,
   assignment,
+  unsavedEdits,
+  onTakeUsed,
   onRedescribe,
   onDesign,
   busy,
@@ -118,6 +132,8 @@ function PlanTable({
   bookId: string;
   plan: CastPlan;
   assignment: VoiceAssignment | null;
+  unsavedEdits: boolean;
+  onTakeUsed?: TakeUsed;
   onRedescribe: () => void;
   onDesign: () => void;
   busy: boolean;
@@ -125,6 +141,7 @@ function PlanTable({
   const update = useUpdateCastPlan(bookId);
   const save = (u: RowUpdate) => update.mutate([u]);
   const todo = rowsToDesign(plan);
+  const ready = rowsToCast(plan, assignment);
   const protagonist = plan.protagonist_suggestion;
   return (
     <>
@@ -141,7 +158,15 @@ function PlanTable({
       )}
       <ul className="m-0 list-none p-0" aria-label="cast plan">
         {planRows(plan).map((row) => (
-          <PlanRowView key={row.character_id} bookId={bookId} plan={plan} row={row} onSave={save} />
+          <PlanRowView
+            key={row.character_id}
+            bookId={bookId}
+            plan={plan}
+            row={row}
+            assignment={assignment}
+            onTakeUsed={onTakeUsed}
+            onSave={save}
+          />
         ))}
       </ul>
       {plan.notes.map((n) => (
@@ -151,10 +176,20 @@ function PlanTable({
       ))}
       {update.error && <PlainError className="mt-2" error={update.error} title="couldn't save that change" />}
       <DeliverySection bookId={bookId} delivery={plan.delivery} assignment={assignment} />
+      {unsavedEdits && (todo.length > 0 || ready.length > 0) && (
+        <p className="m-0 mt-3 text-xs text-ink-2">
+          Save your casting first: a voice you picked is kept only once it is saved.
+        </p>
+      )}
       <div className="mt-3 flex items-center gap-2">
         {todo.length > 0 ? (
           <button className="key" disabled={busy || update.isPending} onClick={onDesign}>
             Design {todo.length} voice{todo.length === 1 ? "" : "s"} (about {designMinutes(todo)} min)
+          </button>
+        ) : ready.length > 0 ? (
+          <button className="key" disabled={busy || update.isPending} onClick={onDesign}>
+            Use {ready.length === 1 ? "the designed voice" : "the designed voices"} for{" "}
+            {ready.map((r) => r.name).join(", ")}
           </button>
         ) : (
           <span className="text-xs text-ink-2">Every voice is designed and cast.</span>
@@ -300,11 +335,15 @@ function PlanRowView({
   bookId,
   plan,
   row,
+  assignment,
+  onTakeUsed,
   onSave,
 }: {
   bookId: string;
   plan: CastPlan;
   row: PlanRow;
+  assignment: VoiceAssignment | null;
+  onTakeUsed?: TakeUsed;
   onSave: (u: RowUpdate) => void;
 }) {
   const id = row.character_id;
@@ -395,19 +434,36 @@ function PlanRowView({
           </button>
         )}
       </div>
-      {open && row.design_id && <Takes bookId={bookId} row={row} />}
+      {open && row.design_id && (
+        <Takes
+          bookId={bookId}
+          row={row}
+          inUse={castVoice(row, assignment) ?? row.voice_id}
+          onUsed={onTakeUsed}
+        />
+      )}
     </li>
   );
 }
 
-function Takes({ bookId, row }: { bookId: string; row: PlanRow }) {
+function Takes({
+  bookId,
+  row,
+  inUse,
+  onUsed,
+}: {
+  bookId: string;
+  row: PlanRow;
+  inUse: string | null; // the voice the row is cast with, which may not be one of these takes
+  onUsed?: TakeUsed;
+}) {
   const design = useDesign(row.design_id, false);
   const swap = useCastTake(bookId);
   if (!design.data) return <p className="m-0 mt-1 text-xs text-ink-3">Loading takes…</p>;
   return (
     <ul className="m-0 mt-1 list-none p-0" aria-label={`${row.name}'s takes`}>
       {design.data.takes.map((t) => {
-        const current = t.kept_voice_id !== null && t.kept_voice_id === row.voice_id;
+        const current = t.kept_voice_id !== null && t.kept_voice_id === inUse;
         return (
           <li key={t.take} className="py-1" aria-label={`take ${t.take}`}>
             <div className="flex items-center gap-2 text-xs">
@@ -419,7 +475,19 @@ function Takes({ bookId, row }: { bookId: string; row: PlanRow }) {
                 <button
                   className="key quiet ml-auto px-2 py-[2px]"
                   disabled={swap.isPending}
-                  onClick={() => swap.mutate({ characterId: row.character_id, take: t.take })}
+                  onClick={() => 
+                    swap.mutate(
+                      { characterId: row.character_id, take: t.take },
+                      {
+                        onSuccess: ({ plan, assignment }) => {
+                          const sharing = plan.rows.concat(plan.narrator).filter(
+                            (r) => r.same_as === row.character_id && !r.keep_current,
+                          );
+                          onUsed?.([row.character_id, ...sharing.map((r) => r.character_id)], assignment);
+                        },
+                      },
+                    )
+                  }
                 >
                   use this take
                 </button>

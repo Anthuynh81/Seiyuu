@@ -12,6 +12,22 @@ export function castingFromServer(a: VoiceAssignment): CastingState {
   return { narrator: a.narrator_voice_id, thought: a.thought_voice_id, stage: a.stage, map: { ...a.assignments } };
 }
 
+/** A new server copy arrived (a take swap, a finished design job, a refetch): take it, but keep
+    every choice the user has changed since `base`, the server copy they were editing. */
+export function mergeCasting(base: VoiceAssignment, server: VoiceAssignment, local: CastingState): CastingState {
+  const pick = <T,>(mine: T, was: T, now: T): T => (mine === was ? now : mine);
+  const map: Record<string, string> = {};
+  for (const [id, now] of Object.entries(server.assignments)) {
+    map[id] = id in local.map ? pick(local.map[id], base.assignments[id], now) : now;
+  }
+  return {
+    narrator: pick(local.narrator, base.narrator_voice_id, server.narrator_voice_id),
+    thought: pick(local.thought, base.thought_voice_id, server.thought_voice_id),
+    stage: pick(local.stage, base.stage, server.stage),
+    map,
+  };
+}
+
 /** Dirty tracking: does the local copy differ from what the server holds? Map
     comparison is key-order independent. */
 export function castingDiffers(server: VoiceAssignment, local: CastingState): boolean {

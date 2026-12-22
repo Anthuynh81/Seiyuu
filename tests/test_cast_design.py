@@ -30,6 +30,7 @@ from seiyuu.services.cast_plan import (
     RowUpdate,
     apply_updates,
     load_plan,
+    note_saved_cast,
     run_describe_cast,
     save_plan,
 )
@@ -240,6 +241,163 @@ def test_swap_a_row_to_another_take(described):
         keep_other_take(cfg, BOOK, "new", 1)  # shares Kim's voice; designs nothing
 
 
+# -- hand picks ----------------------------------------------------------------------------------
+
+
+def _my_pick(cfg, voice_id="my_pick"):
+    VoiceLibrary(cfg.voices_dir).save(
+        VoiceMeta(
+            voice_id=voice_id,
+            name="Mine",
+            kind=VoiceKind.PRESET,
+            engine="kokoro",
+            preset_id="af_heart",
+        )
+    )
+    return voice_id
+
+
+def _design(cfg, **kw):
+    engine = Designer()
+    plan, cast = run_design_cast(cfg, BOOK, engine=engine, validator=Checker(), gpu=Gpu(), **kw)
+    return plan, cast, engine
+
+
+def _recast(cfg, **changes):
+    """What PUT /assignment does: save the cast, then mark the hand picks."""
+    before = load_existing_assignment(cfg.output_dir, BOOK)
+    narrator = changes.pop("narrator", before.narrator_voice_id)
+    after = before.model_copy(
+        update={"narrator_voice_id": narrator, "assignments": {**before.assignments, **changes}}
+    )
+    save_assignment(after, cfg.output_dir)
+    note_saved_cast(cfg.output_dir, before, after)
+
+
+def _kept(cfg):
+    plan = load_plan(cfg.output_dir, BOOK)
+    return {r.character_id for r in [plan.narrator, *plan.rows] if r.keep_current}
+
+
+def test_a_take_swap_leaves_everyone_elses_voice_alone(described):
+    cfg = described
+    _design(cfg)
+    before = load_existing_assignment(cfg.output_dir, BOOK)
+    pick = _my_pick(cfg)
+    # saved without marking, as by an older version: the swap itself must not touch it
+    save_assignment(
+        before.model_copy(update={"assignments": {**before.assignments, "staff": pick}}),
+        cfg.output_dir,
+    )
+    _, after = keep_other_take(cfg, BOOK, "kim", 2)
+    assert after.assignments["staff"] == pick
+    assert after.narrator_voice_id == before.narrator_voice_id
+    assert after.assignments["kim"] == after.assignments["new"] != before.assignments["kim"]
+
+
+def test_designing_keeps_a_voice_picked_by_hand(described):
+    cfg = described
+    _design(cfg)
+    pick = _my_pick(cfg)
+    _recast(cfg, staff=pick, narrator=pick)
+    assert _kept(cfg) == {"staff", NARRATOR_ROW}
+    plan = load_plan(cfg.output_dir, BOOK)
+    kim = RowUpdate(character_id="kim", description="A gruff voice.")
+    save_plan(cfg.output_dir, apply_updates(plan, [kim]))
+    _, cast, engine = _design(cfg)
+    assert len(engine.designs) == 2  # Kim only
+    assert cast.assignments["staff"] == cast.narrator_voice_id == pick
+
+
+def test_a_hand_pick_from_before_picks_were_marked_is_kept(described):
+    cfg = described
+    _design(cfg)
+    before = load_existing_assignment(cfg.output_dir, BOOK)
+    # a voice id that only looks like the caster's narrator_<preset>
+    pick = _my_pick(cfg, "narrator_as_a_character_54e7")
+    save_assignment(before.model_copy(update={"narrator_voice_id": pick}), cfg.output_dir)
+    plan = load_plan(cfg.output_dir, BOOK)
+    for row in [plan.narrator, *plan.rows]:
+        row.keep_current = False
+    save_plan(cfg.output_dir, plan.model_copy(update={"picks_marked": False}))
+    assert _kept(cfg) == {NARRATOR_ROW}
+    assert _design(cfg)[1].narrator_voice_id == pick
+
+
+def test_a_fully_designed_cast_has_no_hand_picks(described):
+    cfg = described
+    share = RowUpdate(character_id=NARRATOR_ROW, same_as="kim")
+    save_plan(cfg.output_dir, apply_updates(load_plan(cfg.output_dir, BOOK), [share]))
+    _, cast, _ = _design(cfg)
+    plan = load_plan(cfg.output_dir, BOOK)
+    save_plan(cfg.output_dir, plan.model_copy(update={"picks_marked": False}))
+    assert _kept(cfg) == set()
+    assert _design(cfg)[1] == cast
+
+
+def test_unticking_a_hand_pick_lasts_and_gives_the_designed_voice(described):
+    cfg = described
+    plan, designed, _ = _design(cfg)
+    _recast(cfg, staff=_my_pick(cfg))
+    untick = RowUpdate(character_id="staff", keep_current=False)
+    save_plan(cfg.output_dir, apply_updates(load_plan(cfg.output_dir, BOOK), [untick]))
+    _recast(cfg)  # another save that changes nothing about them
+    assert _kept(cfg) == set()
+    assert _design(cfg)[1] == designed
+
+
+def test_moving_back_to_the_designed_voice_unticks(described):
+    cfg = described
+    _, designed, _ = _design(cfg)
+    _recast(cfg, staff=_my_pick(cfg))
+    _recast(cfg, staff=designed.assignments["staff"])
+    assert _kept(cfg) == set()
+
+
+def test_a_voice_picked_while_designing_is_kept(described):
+    cfg = described
+    _design(cfg)
+    kim = RowUpdate(character_id="kim", description="A gruff voice.")
+    save_plan(cfg.output_dir, apply_updates(load_plan(cfg.output_dir, BOOK), [kim]))
+    pick = _my_pick(cfg)
+    done = []
+
+    def pick_midway():
+        if not done:
+            done.append(1)
+            _recast(cfg, staff=pick)
+
+    _, cast, _ = _design(cfg, check_cancel=pick_midway)
+    assert cast.assignments["staff"] == pick and _kept(cfg) == {"staff"}
+
+
+def test_describing_a_cast_that_already_has_picks_marks_them(tmp_path):
+    cfg = make_settings(tmp_path)
+    _write(cfg, _report())
+    pick = _my_pick(cfg)
+    save_assignment(
+        VoiceAssignment(
+            book_id=BOOK,
+            narrator_voice_id="narrator_af_heart",
+            assignments={"kim": "kim_auto", "new": "new_auto", "staff": pick},
+        ),
+        cfg.output_dir,
+    )
+    run_describe_cast(cfg, BOOK, provider=FakeLLM())
+    assert _kept(cfg) == {"staff"}
+    run_describe_cast(cfg, BOOK, provider=FakeLLM())  # describing again keeps the tick
+    assert _kept(cfg) == {"staff"}
+
+
+def test_sharing_with_a_hand_picked_character_shares_the_pick(described):
+    cfg = described
+    _design(cfg)
+    pick = _my_pick(cfg)
+    _recast(cfg, kim=pick)
+    assert _kept(cfg) == {"kim"}
+    assert _design(cfg)[1].assignments["new"] == pick  # "same voice as Kim"
+
+
 def test_design_cast_needs_a_plan(tmp_path):
     cfg = make_settings(tmp_path)
     with pytest.raises(ServiceError, match="describe the cast first"):
@@ -294,6 +452,24 @@ def test_api_design_cast_then_swap_a_take(client):
     assert body["assignment"]["assignments"]["new"] == new_kim
     bad = client.post(f"/api/books/{BOOK}/cast-plan/rows/kim/take", json={"take": 7})
     assert bad.status_code == 422
+
+
+def test_api_saving_a_cast_marks_the_hand_picks(client):
+    _wait(client, client.post(f"/api/books/{BOOK}/cast-plan/design").json()["job_id"])
+    url = f"/api/books/{BOOK}/assignment"
+    cast = client.get(url).json()
+    body = {k: cast[k] for k in ("stage", "narrator_voice_id", "assignments", "thought_voice_id")}
+    body["assignments"]["staff"] = cast["assignments"]["kim"]
+    assert client.put(url, json=body).status_code == 200
+
+    def kept():
+        plan = client.get(f"/api/books/{BOOK}/cast-plan").json()
+        return [r["character_id"] for r in plan["rows"] if r["keep_current"]]
+
+    assert kept() == ["staff"]
+    reset = client.post(f"{url}/draft", json={"strategy": "smart", "keep_existing": False})
+    assert reset.status_code == 201, reset.text
+    assert kept() == []
 
 
 def test_api_design_cast_needs_a_plan(tmp_path, monkeypatch):

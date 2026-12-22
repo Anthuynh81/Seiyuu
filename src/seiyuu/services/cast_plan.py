@@ -31,7 +31,9 @@ from seiyuu.attribute.cache import AttributionCache, SketchCacheKey
 from seiyuu.attribute.genders import name_patterns, narration_texts, sentences
 from seiyuu.attribute.models import AttributionReport, SegmentType
 from seiyuu.repository import atomic_write_text
+from seiyuu.services.assignment import load_existing_assignment
 from seiyuu.services.common import ServiceError
+from seiyuu.voices import VoiceAssignment
 from seiyuu.voices.delivery import (
     CAST_PLAN_NAME,
     Delivery,
@@ -79,7 +81,9 @@ class PlanRow(BaseModel):
     sample_lines: list[str] = []  # candidates from the book (their lines; narration for narrator)
     sample_index: int = 0  # 0-based into sample_lines
     same_as: str | None = None  # another row's character_id: share its voice, design nothing
-    keep_current: bool = False  # skip designing; keep whatever voice is assigned today
+    # skip designing; keep whatever voice is assigned today. Ticked by the user, or by
+    # mark_hand_picks when they cast another voice themselves.
+    keep_current: bool = False
     takes: int = Field(default=TAKES_FULL, ge=1, le=5)
     edited: bool = False  # the user changed it: a re-draft leaves it alone
     drafted_by: str | None = None  # "llm" | "default" | None (fallback after a bad reply)
@@ -100,6 +104,8 @@ class CastPlan(BaseModel):
     # Read by the render (voices/delivery.py). A plan written before it existed loads with the
     # defaults, which is also what a book with no plan renders with.
     delivery: Delivery = Delivery()
+    # False on a plan written before hand picks were marked: load_plan marks them once.
+    picks_marked: bool = False
 
 
 class RowUpdate(BaseModel):
@@ -291,6 +297,8 @@ def draft_plan(
         ):
             # same voice brief as before: the voice designed from it still fits
             row.design_id, row.voice_id = prior.design_id, prior.voice_id
+        if prior is not None:
+            row.keep_current = prior.keep_current
         rows.append(row)
 
     first_person = is_first_person(report)
@@ -309,6 +317,7 @@ def draft_plan(
                 existing.narrator.design_id,
                 existing.narrator.voice_id,
             )
+            narrator.keep_current = existing.narrator.keep_current
     flatten_same_as(rows, narrator)
     protagonist = None
     if first_person and rows:
@@ -362,6 +371,72 @@ def cached_sketcher(
     return sketch
 
 
+# -- hand picks ----------------------------------------------------------------------------------
+
+# narrator_<kokoro preset>, the caster's default; not a voice named "Narrator as a character"
+_AUTO_NARRATOR = re.compile(r"narrator_[abefhijpz][fm]_[a-z]+")
+
+
+def _cast_voice(row: PlanRow, assignment: VoiceAssignment) -> str | None:
+    if row.character_id == NARRATOR_ROW:
+        return assignment.narrator_voice_id
+    return assignment.assignments.get(row.character_id)
+
+
+def _is_hand_pick(plan: CastPlan, row: PlanRow, assignment: VoiceAssignment) -> bool:
+    """Whether the row is cast with a voice that neither the auto-caster nor this plan gave it."""
+    voice = _cast_voice(row, assignment)
+    if voice is None or voice == row.voice_id or voice == f"{row.character_id}_auto":
+        return False
+    if row.character_id == NARRATOR_ROW and _AUTO_NARRATOR.fullmatch(voice):
+        return False
+    if row.same_as is not None:
+        target = next((r for r in plan.rows if r.character_id == row.same_as), None)
+        if target is not None and voice in (target.voice_id, _cast_voice(target, assignment)):
+            return False
+    return True
+
+
+def mark_hand_picks(
+    plan: CastPlan,
+    assignment: VoiceAssignment,
+    *,
+    before: VoiceAssignment | None = None,
+    only: set[str] | None = None,
+) -> None:
+    """Tick "keep current voice" (in place) on every row the user cast by hand, so designing
+    the cast never replaces the pick.
+
+    With ``before``, only rows whose voice changed since then are looked at, and one moved back
+    to its designed or auto voice is unticked. A row whose voice did not change is left alone:
+    unticking a hand pick is how the user asks for a designed voice after all. ``only`` limits
+    it to some rows."""
+    for row in [plan.narrator, *plan.rows]:
+        if only is not None and row.character_id not in only:
+            continue
+        if before is None:
+            row.keep_current = row.keep_current or _is_hand_pick(plan, row, assignment)
+        elif _cast_voice(row, before) != _cast_voice(row, assignment):
+            row.keep_current = _is_hand_pick(plan, row, assignment)
+
+
+def note_saved_cast(
+    output_dir: Path, before: VoiceAssignment | None, assignment: VoiceAssignment
+) -> None:
+    """After a cast is saved outside the designer: mark the new hand picks in the book's plan
+    (nothing to do without one; drafting the plan marks them then)."""
+    try:
+        plan = load_plan(output_dir, assignment.book_id)
+    except ValueError:
+        return  # a damaged plan is reported where it is opened; the cast itself is saved
+    if plan is None:
+        return
+    marked = plan.model_copy(deep=True)
+    mark_hand_picks(marked, assignment, before=before)
+    if marked != plan:
+        save_plan(output_dir, marked)
+
+
 # -- edits + persistence -------------------------------------------------------------------------
 
 
@@ -388,6 +463,7 @@ def apply_updates(plan: CastPlan, updates: list[RowUpdate]) -> CastPlan:
             if upd.same_as == NARRATOR_ROW:
                 raise ServiceError("cast plan: a character can't share the narrator's voice")
             row.same_as = upd.same_as
+            row.keep_current = False  # sharing replaces the voice it had, hand pick or not
         if upd.keep_current is not None:
             row.keep_current = upd.keep_current
         if upd.gender is not None:
@@ -424,7 +500,16 @@ def load_plan(output_dir: Path, book_id: str) -> CastPlan | None:
     path = plan_path(output_dir, book_id)
     if not path.is_file():
         return None
-    return CastPlan.model_validate_json(path.read_text(encoding="utf-8"))
+    plan = CastPlan.model_validate_json(path.read_text(encoding="utf-8"))
+    if not plan.picks_marked:
+        try:
+            assignment = load_existing_assignment(output_dir, book_id)
+        except (OSError, ValueError):
+            return plan  # a damaged assignments.json is reported by whoever needs it
+        if assignment is not None:
+            mark_hand_picks(plan, assignment)
+            plan.picks_marked = True
+    return plan
 
 
 def save_plan(output_dir: Path, plan: CastPlan) -> Path:
@@ -467,6 +552,7 @@ def run_describe_cast(
     book_dir = Path(cfg.books_dir) / book_id
     report, _warnings = load_report(book_dir)
     existing = load_plan(cfg.output_dir, book_id)
+    cast_before = load_existing_assignment(cfg.output_dir, book_id)
     resolved = resolve_advisory(cfg, cfg.describe_provider, cfg.describe_model, None)
     version = cfg.describe_prompt_version
     first_person = is_first_person(report)
@@ -493,5 +579,12 @@ def run_describe_cast(
             )
 
     plan = run_with_provider(cfg, resolved, version, "describe", work, gpu=gpu, provider=provider)
+    cast_now = load_existing_assignment(cfg.output_dir, book_id)
+    if cast_now is not None:
+        known = {r.character_id for r in existing.rows} | {NARRATOR_ROW} if existing else set()
+        new = {r.character_id for r in [plan.narrator, *plan.rows]} - known
+        mark_hand_picks(plan, cast_now, only=new)
+        mark_hand_picks(plan, cast_now, before=cast_before)  # picked while this ran
+        plan.picks_marked = True
     save_run_plan(cfg.output_dir, plan)
     return plan

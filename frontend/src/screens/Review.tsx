@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useBlocker, useSearchParams } from "react-router-dom";
 
 import { ApiError } from "../api/client";
 import {
@@ -19,8 +19,8 @@ import {
   useVoices,
   type SuggestInput,
 } from "../api/hooks";
-import type { CharacterSummary, SegmentRow, SuggestCastResponse } from "../api/types";
-import { chapterOfBlock } from "../api/types";
+import type { CharacterSummary, SegmentRow, SuggestCastResponse, VoiceAssignment } from "../api/types";
+import { chapterOfBlock, NARRATOR_ROW } from "../api/types";
 import { useScreenBook } from "../app/currentBook";
 import { usePlayer } from "../app/usePlayer";
 import { NextStep } from "../components/NextStep";
@@ -33,6 +33,7 @@ import {
   castingFromServer,
   castingVoicesDiffer,
   genderLabel,
+  mergeCasting,
   type CastingState,
 } from "../lib/casting";
 import { buildEmotionMap, emotionKey } from "../lib/emotion";
@@ -42,6 +43,7 @@ import { findLine, matchesSpeaker, readLocation, walkToNextCheck } from "../lib/
 import { canPlay, describeEditWarning, mergeSuggestions, type LineTarget } from "../lib/reviewTools";
 import { CharacterEditor } from "./review/CharacterEditor";
 import { isReviewable, useFrontier, useSpoilerSafe } from "./review/helpers";
+import { LeaveCastingDialog } from "./review/LeaveCastingDialog";
 import { HistoryDrawer } from "./review/HistoryDrawer";
 import { MergeSuggestions } from "./review/MergeSuggestions";
 import { EmotionPopover, ReassignPopover } from "./review/popovers";
@@ -139,14 +141,55 @@ export function Review() {
   const suggestCast = useSuggestCast(bookId ?? "");
   const saveCast = useSaveAssignment(bookId ?? "");
   const [casting, setCasting] = useState<CastingState | null>(null);
+  const castBase = useRef<VoiceAssignment | null>(null); // the server copy `casting` started from
   useEffect(() => {
-    const a = assignment.data;
-    setCasting(a ? castingFromServer(a) : null);
+    const a = assignment.data ?? null;
+    const base = castBase.current;
+    castBase.current = a;
+    setCasting((cur) => {
+      if (!a) return null;
+      return cur && base?.book_id === a.book_id ? mergeCasting(base, a, cur) : castingFromServer(a);
+    });
   }, [assignment.data]);
   const castingDirty = useMemo(
     () => (assignment.data && casting ? castingDiffers(assignment.data, casting) : false),
     [assignment.data, casting],
   );
+  // leaving this book's page (a link, a notice, browser Back) with unsaved casting asks first
+  const leaving = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      castingDirty &&
+      (currentLocation.pathname !== nextLocation.pathname ||
+        new URLSearchParams(nextLocation.search).get("book") !== bookId),
+  );
+  // closing or reloading the tab gets the browser's own question
+  useEffect(() => {
+    if (!castingDirty) return;
+    const ask = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [castingDirty]);
+  const saveCasting = (then?: { saved?: () => void; failed?: () => void }) => {
+    if (!casting) return;
+    // capture BEFORE the save overwrites the server copy: did the voices actually change (vs a
+    // stage-only edit)? Only that makes audio stale.
+    const voicesChanged = assignment.data ? castingVoicesDiffer(assignment.data, casting) : true;
+    saveCast.mutate(
+      {
+        stage: casting.stage,
+        narrator_voice_id: casting.narrator,
+        assignments: casting.map,
+        thought_voice_id: casting.thought,
+      },
+      {
+        onSuccess: () => {
+          if (voicesChanged) setStaleAfterSave(true);
+          then?.saved?.();
+        },
+        onError: () => then?.failed?.(),
+      },
+    );
+  };
   // A voice-changing save on a rendered book makes the audio stale. Tracked (not derived from
   // saveCast.isSuccess) so a stage-only draft->final save never claims the audio is stale, and
   // set-true-only so a later stage-only save can't clear a still-pending voice change. Cleared on
@@ -749,22 +792,7 @@ export function Review() {
                     <button
                       className="key ml-auto px-3 py-[3px]"
                       disabled={!castingDirty || saveCast.isPending}
-                      onClick={() => {
-                        // capture BEFORE the save overwrites the server copy: did the voices
-                        // actually change (vs a stage-only edit)? Only that makes audio stale.
-                        const voicesChanged = assignment.data
-                          ? castingVoicesDiffer(assignment.data, casting)
-                          : true;
-                        saveCast.mutate(
-                          {
-                            stage: casting.stage,
-                            narrator_voice_id: casting.narrator,
-                            assignments: casting.map,
-                            thought_voice_id: casting.thought,
-                          },
-                          { onSuccess: () => voicesChanged && setStaleAfterSave(true) },
-                        );
-                      }}
+                      onClick={() => saveCasting()}
                     >
                       {saveCast.isPending ? "saving…" : castingDirty ? "save casting" : "saved ✓"}
                     </button>
@@ -823,6 +851,23 @@ export function Review() {
                 <CastPlanPanel
                   bookId={bookId}
                   assignment={assignment.data ?? null}
+                  unsavedEdits={castingDirty}
+                  onTakeUsed={(ids, now) =>
+                    // the take is what the user just chose, over an unsaved pick for the same row
+                    setCasting(
+                      (cur) =>
+                        cur && {
+                          ...cur,
+                          narrator: ids.includes(NARRATOR_ROW) ? now.narrator_voice_id : cur.narrator,
+                          map: Object.fromEntries(
+                            Object.entries(cur.map).map(([id, v]) => [
+                              id,
+                              ids.includes(id) ? (now.assignments[id] ?? v) : v,
+                            ]),
+                          ),
+                        },
+                    )
+                  }
                   onClose={() => setDesignOpen(false)}
                 />
               )}
@@ -850,7 +895,8 @@ export function Review() {
                         ...(confirmPaid ? { confirm_paid: true } : {}),
                       },
                       {
-                        onSuccess: () => {
+                        onSuccess: (d) => {
+                          setCasting(castingFromServer(d.assignment)); // replaces unsaved edits, as the panel says
                           // the next AI apply's progress estimate (only a finished one counts)
                           if (useLlm) rememberAiApply((performance.now() - started) / 1000);
                           closeSuggest();
@@ -1141,6 +1187,14 @@ export function Review() {
           bookId={bookId}
         />
       )}
+      {leaving.state === "blocked" && (
+        <LeaveCastingDialog
+          saving={saveCast.isPending}
+          onSave={() => saveCasting({ saved: leaving.proceed, failed: leaving.reset })}
+          onDiscard={leaving.proceed}
+          onStay={leaving.reset}
+        />
+      )}
       {resetOpen && assignment.data && (
         <ResetCastDialog
           assignment={assignment.data}
@@ -1155,7 +1209,10 @@ export function Review() {
           onConfirm={() => {
             setResetOpen(false);
             // the reset starts over with the collision-free caster (the hash one is CLI-only now)
-            draftCast.mutate({ strategy: "smart", stage: savedStage, keep_existing: false });
+            draftCast.mutate(
+              { strategy: "smart", stage: savedStage, keep_existing: false },
+              { onSuccess: (d) => setCasting(castingFromServer(d.assignment)) }, // unsaved edits go too
+            );
           }}
           onClose={() => setResetOpen(false)}
         />

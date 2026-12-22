@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render } from "@testing-library/react";
-import type { ReactElement, ReactNode } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { createContext, type ReactElement, type ReactNode, useContext } from "react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { vi } from "vitest";
 
 import { PlayerProvider } from "../app/player";
@@ -17,22 +17,32 @@ export function makeQueryClient(): QueryClient {
   });
 }
 
+const Ui = createContext<ReactNode>(null);
+/** The route element is fixed when the router is made; reading the ui from context lets
+    rerender() replace it. */
+// oxlint-disable-next-line react/only-export-components -- a test helper, never hot-reloaded
+function RoutedUi() {
+  return <PlayerProvider>{useContext(Ui)}</PlayerProvider>;
+}
+
 /** Render under the real provider stack (react-query + router + player) the way main.tsx
-    composes it. Screens are routed components; pass `route` when one reads the location. */
+    composes it. Screens are routed components; pass `route` when one reads the location. The
+    returned `router` navigates the way browser Back or a typed link would. */
 export function renderWithProviders(
   ui: ReactElement,
   { route = "/", queryClient = makeQueryClient() }: { route?: string; queryClient?: QueryClient } = {},
 ) {
+  const router = createMemoryRouter([{ path: "*", element: <RoutedUi /> }], { initialEntries: [route] });
   function Wrapper({ children }: { children: ReactNode }) {
     return (
       <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={[route]}>
-          <PlayerProvider>{children}</PlayerProvider>
-        </MemoryRouter>
+        <Ui.Provider value={children}>
+          <RouterProvider router={router} />
+        </Ui.Provider>
       </QueryClientProvider>
     );
   }
-  return { queryClient, ...render(ui, { wrapper: Wrapper }) };
+  return { queryClient, router, ...render(ui, { wrapper: Wrapper }) };
 }
 
 // -- fetch route mock ------------------------------------------------------------------------
