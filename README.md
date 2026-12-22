@@ -168,7 +168,7 @@ whisper validation and per-segment cost/cache paths as every other engine.
 
 Qwen3-TTS 1.7B (Apache-2.0) clones a voice from a short clip and can also **design** one from a
 written description. On a machine where Breeze TTS 2 (below) is not set up it designs the
-voices and is the default engine for new clones (the Clone dialog and `seiyuu voice clone`); pick `--engine breeze` / `chatterbox` / `indextts2` / `elevenlabs` for the others. Like IndexTTS-2 it runs as a worker in its **own** env (it pins torch
+voices and is the default engine for new clones (the New voice window and `seiyuu voice clone`); on the command line, pick `--engine breeze` / `chatterbox` / `indextts2` / `elevenlabs` for the others. Like IndexTTS-2 it runs as a worker in its **own** env (it pins torch
 2.8/cu128 and transformers 5.15.1), through [faster-qwen3-tts](https://github.com/andimarafioti/faster-qwen3-tts):
 
 ```bash
@@ -188,7 +188,7 @@ Then in `.env`: `QWEN3TTS_WORKER_PYTHON=...\qwen3-tts\.venv\Scripts\python.exe` 
 mode when its `meta.json` binds a transcript (`settings.qwen3tts.ref_text_digest`, a digest of
 `reference.wav` plus the `reference.txt` beside it, so the transcript is part of the segment cache
 key); otherwise from the speaker embedding alone. A Qwen clone of a clip up to 30 s writes both:
-the transcript is yours if you typed one (`--transcript`, or the dialog's "what the clip says"),
+the transcript is yours if you typed one (`--transcript`, or the window's "what the clip says"),
 otherwise whisper's (CPU). Longer clips, silence, or a failed transcription clone from the sound
 alone, because a long reference shares Qwen's generation budget and would cut long lines short.
 `scripts/design_voices.py` writes both too. A `reference.txt` dropped in by hand is ignored, and
@@ -200,7 +200,17 @@ uv run seiyuu voice clone "Elena" elena.wav --consent              # transcribed
 uv run seiyuu voice clone "Elena" elena.wav --consent --transcript "Call me Elena."
 ```
 
-**Describe a voice.** On the Voices screen, "describe a voice" designs one from a written
+**The New voice window.** "new voice" on the Voices screen, or "+ new voice for <name>" in a
+character's voice list, opens one window with two ways to make a voice. Opened from a character
+(or the narrator), it casts the voice on them as soon as it is saved.
+
+- **Clone:** add a clip, confirm you have the speaker's permission, and hear a sample. Nothing
+  joins your voices until you press "save voice"; until then the clip is a draft under
+  `voices/_drafts/`, deleted when you close the window (or after a day if the page was lost).
+- **Describe:** write how the voice should sound, hear three takes, keep one. Closing the window
+  does not stop it: takes you haven't chosen from wait under "Unfinished".
+
+**How describing works.** It designs a voice from a written
 description: the design engine (Breeze TTS 2 where it is set up, otherwise Qwen3-TTS VoiceDesign)
 speaks a line in a new voice a few times (a `design` job on the GPU: about a minute to load the
 model, then ~5 s per take). Each take is checked by whisper (did it say exactly its line?) and
@@ -286,7 +296,7 @@ Then in `.env`: `BREEZE_WORKER_PYTHON=...\breeze-tts\.venv\Scripts\python.exe`,
   frees all its VRAM.
 
 **Breeze is the default cloning engine once it is set up.** When `BREEZE_WORKER_PYTHON`, the
-checkout and the weights are all present, a new clone (`seiyuu voice clone`, the Clone dialog)
+checkout and the weights are all present, a new clone (`seiyuu voice clone`, the New voice window)
 and a designed voice are Breeze voices, and Breeze also designs the takes (its reference-free
 "voice design" mode: the same checkpoint, so nothing is swapped between designing a cast and
 rendering with it). Qwen3-TTS stays selectable for clones. Without the Breeze environment

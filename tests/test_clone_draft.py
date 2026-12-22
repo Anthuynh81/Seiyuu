@@ -347,3 +347,14 @@ def test_a_draft_without_consent_cannot_be_saved(client):
     path.write_text(json.dumps({**_meta(client, draft_id), "consent": None}), encoding="utf-8")
     with pytest.raises(ServiceError, match="no consent record"):
         save_draft(client.voices, draft_id)
+
+
+def test_a_server_start_clears_old_drafts_and_leaves_recent_ones(tmp_path):
+    root = make_settings(tmp_path).voices_dir / "_drafts"
+    for draft_id, age in (("0123456789ab", 25 * 3600), ("ba9876543210", 3600)):
+        (root / draft_id).mkdir(parents=True)
+        (root / draft_id / "meta.json").write_text("{}", encoding="utf-8")
+        made = time.time() - age
+        os.utime(root / draft_id / "meta.json", (made, made))
+    with TestClient(create_app(settings=make_settings(tmp_path))):
+        assert [d.name for d in root.iterdir()] == ["ba9876543210"]

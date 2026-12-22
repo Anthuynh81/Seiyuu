@@ -860,13 +860,23 @@ export function useCreateCloneDraft() {
   });
 }
 
+/** A voice just saved: list it now, from the reply. It is cast at once, and the refetch can take
+    seconds on a busy server: until then its row would read as having no voice. */
+function addVoice(qc: QueryClient, voice: VoiceOut) {
+  qc.setQueryData<VoiceListOut>(
+    ["voices"],
+    (cur) => cur && { ...cur, voices: [...cur.voices.filter((v) => v.voice_id !== voice.voice_id), voice] },
+  );
+  void qc.invalidateQueries({ queryKey: ["voices"] });
+}
+
 /** Save a draft as a library voice, with the sample already heard. The draft is gone after. */
 export function useSaveCloneDraft() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ draftId, name }: { draftId: string; name: string }) =>
       postJson<ClonedVoiceOut>(`${cloneDraftUrl(draftId)}/save`, { name }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["voices"] }),
+    onSuccess: (voice) => addVoice(qc, voice),
   });
 }
 
@@ -1036,8 +1046,8 @@ export function useKeepDesignTake() {
   return useMutation({
     mutationFn: ({ designId, ...body }: { designId: string; take: number; name?: string }) =>
       postJson<VoiceOut>(`/api/designs/${encodeURIComponent(designId)}/keep`, body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["voices"] });
+    onSuccess: (voice) => {
+      addVoice(qc, voice);
       qc.invalidateQueries({ queryKey: ["designs"] });
     },
   });

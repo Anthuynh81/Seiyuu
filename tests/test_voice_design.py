@@ -619,8 +619,7 @@ def test_api_resume_and_discard_unknown_ids_are_404(client, bad):
 
 def test_a_take_kept_while_later_ones_are_made_stays_kept(tmp_path):
     """The job holds the record for minutes; saving its next take must not undo a keep."""
-    record = start_design(tmp_path / "data", name="Old man", description="Gruff", text=TEXT, takes=3)
-    directory = design_dir(tmp_path / "data", record.design_id)
+    _record, directory = _start(tmp_path / "data")
     kept: list[str] = []
 
     class KeepsTheFirstMidRun(Checker):

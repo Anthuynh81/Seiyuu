@@ -2863,6 +2863,15 @@ describe("Review: new voice for a character", () => {
     expect(server.jsonBodyOf("PUT", "/assignment")).toMatchObject({ assignments: { alice: "v-new", bob: "v-narr" } });
   });
 
+  it("the row shows the new voice at once, even while a busy server is slow to list it", async () => {
+    const { user, server } = await openFor("alice", "Alice");
+    await pick(user, /^Alice/, "+ new voice for Alice");
+    server.on("GET", "/api/voices", () => new Promise<Response>(() => {})); // no answer from here on
+    await makeAndKeep(user);
+    expect(await screen.findByText("Sable is now Alice's voice.")).toBeInTheDocument();
+    expect(within(await row(/^Alice/)).getByRole("button", { name: /^Sable · kokoro/ })).toBeInTheDocument();
+  });
+
   it("the saved recording is called stale, and the line goes once another voice is picked", async () => {
     const { user } = await openFor("alice", "Alice", { rendered: true });
     await pick(user, /^Alice/, "+ new voice for Alice");

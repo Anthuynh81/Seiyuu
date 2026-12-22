@@ -39,6 +39,7 @@ from seiyuu.gpu import get_gpu_manager
 from seiyuu.jobs import JobRunner
 from seiyuu.repository import JobStore
 from seiyuu.repository.jobs import JOBS_DB_NAME
+from seiyuu.services.clone_draft import purge_old_drafts
 from seiyuu.settings import Settings, get_settings
 from seiyuu.validate import Validator
 
@@ -69,6 +70,9 @@ def create_app(
         reconciled = runner.start()  # reconcile FIRST — before any request is served
         if reconciled:
             logger.info("startup reconcile settled %d orphaned job row(s)", reconciled)
+        # an unsaved clone is a recording of someone: one left behind by a lost page must not
+        # wait for the next clone to be cleared away
+        purge_old_drafts(cfg.voices_dir)
         app.state.settings = cfg
         app.state.store = store
         app.state.registry = registry
