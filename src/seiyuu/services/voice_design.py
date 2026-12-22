@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import shutil
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -66,6 +67,9 @@ DEFAULT_SAMPLE_TEXT = (
 )
 RECORD_NAME = "design.json"
 DESIGN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+# Held around every read-change-write of a record that exists: a take can be kept while the job
+# is still making the others, and neither may write over what the other just saved.
+_RECORD_LOCK = threading.Lock()
 
 
 def design_engine(cfg: Any) -> str:
@@ -341,7 +345,9 @@ def run_design(
             record.recommended = pick_best(
                 [_as_score(directory, record, t) for t in record.takes]
             ).take
-            save_record(directory, record)
+            with _RECORD_LOCK:
+                record.kept = load_record(directory).kept  # a take kept since the last save
+                save_record(directory, record)
     finally:
         if acquired and release:
             gpu.free_all()
@@ -420,6 +426,8 @@ def keep_take(
         settings=settings,
     )
     library.save(meta)
-    record.kept[take] = vid
-    save_record(directory, record)
+    with _RECORD_LOCK:
+        record = load_record(directory)  # the job may have added takes since the read above
+        record.kept[take] = vid
+        save_record(directory, record)
     return meta

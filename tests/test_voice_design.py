@@ -615,3 +615,23 @@ def test_api_resume_and_discard_unknown_ids_are_404(client, bad):
     _made(client)
     assert client.post(f"/api/designs/{bad}/resume").status_code == 404
     assert client.delete(f"/api/designs/{bad}").status_code == 404
+
+
+def test_a_take_kept_while_later_ones_are_made_stays_kept(tmp_path):
+    """The job holds the record for minutes; saving its next take must not undo a keep."""
+    record = start_design(tmp_path / "data", name="Old man", description="Gruff", text=TEXT, takes=3)
+    directory = design_dir(tmp_path / "data", record.design_id)
+    kept: list[str] = []
+
+    class KeepsTheFirstMidRun(Checker):
+        def validate(self, path, text):
+            if self.calls == 1:  # take 1 is saved, take 2 is being checked
+                meta = keep_take(directory, 1, library=VoiceLibrary(tmp_path / "voices"))
+                kept.append(meta.voice_id)
+            return super().validate(path, text)
+
+    returned = run_design(directory, engine=Designer(), validator=KeepsTheFirstMidRun(), gpu=Gpu())
+
+    assert load_record(directory).kept == {1: kept[0]}
+    assert returned.kept == {1: kept[0]}
+    assert [t.take for t in load_record(directory).takes] == [1, 2, 3]
