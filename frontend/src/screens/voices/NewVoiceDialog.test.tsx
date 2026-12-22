@@ -84,7 +84,7 @@ async function fillClone(user: User) {
   await user.click(screen.getByRole("tab", { name: "Clone" }));
   await user.upload(screen.getByLabelText("audio file"), new File(["wav"], "alice.wav", { type: "audio/wav" }));
   await user.click(screen.getByRole("checkbox", { name: /permission to clone/ }));
-  await user.type(screen.getByLabelText("your name"), "Cyber");
+  await user.type(screen.getByLabelText("your name"), "Tester");
 }
 
 describe("New voice window: describe", () => {
@@ -656,10 +656,10 @@ describe("New voice window: clone", () => {
     expect((form.get("file") as File).name).toBe("alice.wav");
     expect(form.get("name")).toBe("Alice");
     expect(form.get("consent")).toBe("true");
-    expect(form.get("attested_by")).toBe("Cyber");
+    expect(form.get("attested_by")).toBe("Tester");
     expect(form.get("transcript")).toBe("Call me Alice.");
     expect(form.get("engine")).toBeNull();
-    expect(localStorage.getItem("seiyuu.attestedBy")).toBe("Cyber");
+    expect(localStorage.getItem("seiyuu.attestedBy")).toBe("Tester");
 
     await clickNext(user, "save voice");
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
@@ -765,7 +765,7 @@ describe("New voice window: clone", () => {
     const permission = screen.getByRole("checkbox", { name: /permission/ });
     const a = new File(["wav"], "a.wav", { type: "audio/wav", lastModified: 1 });
     await user.type(words, "Hello from clip A");
-    await user.type(screen.getByLabelText("your name"), "Cyber");
+    await user.type(screen.getByLabelText("your name"), "Tester");
     await user.upload(screen.getByLabelText("audio file"), a);
     expect(words).toHaveValue("Hello from clip A"); // typed before the first clip was chosen
     await user.click(permission);
@@ -777,7 +777,7 @@ describe("New voice window: clone", () => {
     expect(screen.getByLabelText("a recording of the voice")).toHaveValue("b.wav");
     expect(words).toHaveValue("");
     expect(permission).not.toBeChecked();
-    expect(screen.getByLabelText("your name")).toHaveValue("Cyber");
+    expect(screen.getByLabelText("your name")).toHaveValue("Tester");
     expect(screen.getByLabelText("voice name")).toHaveValue("Alice");
   });
 
@@ -860,7 +860,7 @@ describe("New voice window: tabs and wording", () => {
     expect(screen.getByLabelText("a line for it to say (optional)")).toHaveValue("Good evening.");
     await user.keyboard("{ArrowRight}");
     expect(screen.getByLabelText("a recording of the voice")).toHaveValue("alice.wav");
-    expect(screen.getByLabelText("your name")).toHaveValue("Cyber");
+    expect(screen.getByLabelText("your name")).toHaveValue("Tester");
     expect(screen.getByLabelText("voice name")).toHaveValue("Elena");
     expect(screen.getAllByRole("tab")).toHaveLength(2);
   });
