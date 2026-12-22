@@ -31,9 +31,9 @@ from seiyuu.attribute.cache import AttributionCache, SketchCacheKey
 from seiyuu.attribute.genders import name_patterns, narration_texts, sentences
 from seiyuu.attribute.models import AttributionReport, SegmentType
 from seiyuu.repository import atomic_write_text
-from seiyuu.services.assignment import load_existing_assignment
+from seiyuu.services.assignment import CAST_LOCK, load_existing_assignment
 from seiyuu.services.common import ServiceError
-from seiyuu.voices import VoiceAssignment
+from seiyuu.voices import VoiceAssignment, VoiceLibrary, VoiceLibraryError
 from seiyuu.voices.delivery import (
     CAST_PLAN_NAME,
     Delivery,
@@ -383,13 +383,19 @@ def _cast_voice(row: PlanRow, assignment: VoiceAssignment) -> str | None:
     return assignment.assignments.get(row.character_id)
 
 
-def _is_hand_pick(plan: CastPlan, row: PlanRow, assignment: VoiceAssignment) -> bool:
-    """Whether the row is cast with a voice that neither the auto-caster nor this plan gave it."""
+def _is_hand_pick(
+    plan: CastPlan, row: PlanRow, assignment: VoiceAssignment, *, by_user: bool = False
+) -> bool:
+    """Whether the row is cast with a voice that neither the auto-caster nor this plan gave it.
+    ``by_user``: the user made this change, so an auto-caster voice is their pick too."""
     voice = _cast_voice(row, assignment)
-    if voice is None or voice == row.voice_id or voice == f"{row.character_id}_auto":
+    if voice is None or voice == row.voice_id:
         return False
-    if row.character_id == NARRATOR_ROW and _AUTO_NARRATOR.fullmatch(voice):
-        return False
+    if not by_user:
+        if voice == f"{row.character_id}_auto":
+            return False
+        if row.character_id == NARRATOR_ROW and _AUTO_NARRATOR.fullmatch(voice):
+            return False
     if row.same_as is not None:
         target = next((r for r in plan.rows if r.character_id == row.same_as), None)
         if target is not None and voice in (target.voice_id, _cast_voice(target, assignment)):
@@ -403,6 +409,7 @@ def mark_hand_picks(
     *,
     before: VoiceAssignment | None = None,
     only: set[str] | None = None,
+    by_user: bool = False,
 ) -> None:
     """Tick "keep current voice" (in place) on every row the user cast by hand, so designing
     the cast never replaces the pick.
@@ -410,31 +417,55 @@ def mark_hand_picks(
     With ``before``, only rows whose voice changed since then are looked at, and one moved back
     to its designed or auto voice is unticked. A row whose voice did not change is left alone:
     unticking a hand pick is how the user asks for a designed voice after all. ``only`` limits
-    it to some rows."""
+    it to some rows; ``by_user`` is for a cast the user saved from the voice pickers."""
     for row in [plan.narrator, *plan.rows]:
         if only is not None and row.character_id not in only:
             continue
         if before is None:
             row.keep_current = row.keep_current or _is_hand_pick(plan, row, assignment)
         elif _cast_voice(row, before) != _cast_voice(row, assignment):
-            row.keep_current = _is_hand_pick(plan, row, assignment)
+            row.keep_current = _is_hand_pick(plan, row, assignment, by_user=by_user)
+
+
+def _mark_old_plan(plan: CastPlan, assignment: VoiceAssignment, library: VoiceLibrary) -> None:
+    """The once-only marking of a plan written before hand picks were marked. A row waiting to
+    be designed again (edited since) is still cast with the voice this book's designer made
+    before; that is not a pick, or the edit would never be designed."""
+    waiting = set()
+    for row in [plan.narrator, *plan.rows]:
+        voice = _cast_voice(row, assignment)
+        if row.voice_id is None and voice is not None:
+            try:
+                tags = library.load(voice).tags
+            except VoiceLibraryError:
+                continue
+            if "designed" in tags and plan.book_id in tags:
+                waiting.add(row.character_id)
+    rows = {r.character_id for r in [plan.narrator, *plan.rows]}
+    mark_hand_picks(plan, assignment, only=rows - waiting)
 
 
 def note_saved_cast(
-    output_dir: Path, before: VoiceAssignment | None, assignment: VoiceAssignment
+    output_dir: Path,
+    before: VoiceAssignment | None,
+    assignment: VoiceAssignment,
+    library: VoiceLibrary,
+    *,
+    by_user: bool = False,
 ) -> None:
     """After a cast is saved outside the designer: mark the new hand picks in the book's plan
     (nothing to do without one; drafting the plan marks them then)."""
-    try:
-        plan = load_plan(output_dir, assignment.book_id)
-    except ValueError:
-        return  # a damaged plan is reported where it is opened; the cast itself is saved
-    if plan is None:
-        return
-    marked = plan.model_copy(deep=True)
-    mark_hand_picks(marked, assignment, before=before)
-    if marked != plan:
-        save_plan(output_dir, marked)
+    with CAST_LOCK:
+        try:
+            plan = load_plan(output_dir, assignment.book_id, library)
+        except ValueError:
+            return  # a damaged plan is reported where it is opened; the cast itself is saved
+        if plan is None:
+            return
+        marked = plan.model_copy(deep=True)
+        mark_hand_picks(marked, assignment, before=before, by_user=by_user)
+        if marked != plan:
+            save_plan(output_dir, marked)
 
 
 # -- edits + persistence -------------------------------------------------------------------------
@@ -496,18 +527,22 @@ def plan_path(output_dir: Path, book_id: str) -> Path:
     return Path(output_dir) / book_id / CAST_PLAN_NAME
 
 
-def load_plan(output_dir: Path, book_id: str) -> CastPlan | None:
+def load_plan(
+    output_dir: Path, book_id: str, library: VoiceLibrary | None = None
+) -> CastPlan | None:
+    """The book's plan, or None. With ``library``, a plan written before hand picks were marked
+    gets them marked; without, it comes as it is and is marked by a later load."""
     path = plan_path(output_dir, book_id)
     if not path.is_file():
         return None
     plan = CastPlan.model_validate_json(path.read_text(encoding="utf-8"))
-    if not plan.picks_marked:
+    if library is not None and not plan.picks_marked:
         try:
             assignment = load_existing_assignment(output_dir, book_id)
         except (OSError, ValueError):
             return plan  # a damaged assignments.json is reported by whoever needs it
         if assignment is not None:
-            mark_hand_picks(plan, assignment)
+            _mark_old_plan(plan, assignment, library)
             plan.picks_marked = True
     return plan
 
@@ -551,7 +586,7 @@ def run_describe_cast(
 
     book_dir = Path(cfg.books_dir) / book_id
     report, _warnings = load_report(book_dir)
-    existing = load_plan(cfg.output_dir, book_id)
+    existing = load_plan(cfg.output_dir, book_id, VoiceLibrary(cfg.voices_dir))
     cast_before = load_existing_assignment(cfg.output_dir, book_id)
     resolved = resolve_advisory(cfg, cfg.describe_provider, cfg.describe_model, None)
     version = cfg.describe_prompt_version

@@ -24,7 +24,12 @@ from collections.abc import Callable
 from typing import Any
 
 from seiyuu.normalize import normalize_text
-from seiyuu.services.assignment import draft_assignment, load_existing_assignment, save_assignment
+from seiyuu.services.assignment import (
+    CAST_LOCK,
+    draft_assignment,
+    load_existing_assignment,
+    save_assignment,
+)
 from seiyuu.services.cast_plan import (
     NARRATOR_ROW,
     CastPlan,
@@ -213,18 +218,23 @@ def run_design_cast(
     replaced voices stay in the library; only the book's casting moves."""
     from seiyuu.services.attribution import load_report
 
-    plan = load_plan(cfg.output_dir, book_id)
+    plan = load_plan(cfg.output_dir, book_id, VoiceLibrary(cfg.voices_dir))
     if plan is None:
         raise ServiceError(f"no cast plan for {book_id!r}; describe the cast first")
     cast_before = load_existing_assignment(cfg.output_dir, book_id)
     plan.picks_marked = True  # load_plan marked any saved cast; save_progress marks the rest
+    all_rows = [plan.narrator, *plan.rows]
+    kept_before = {r.character_id: r.keep_current for r in all_rows}
 
     def save_progress() -> None:
         # a voice picked by hand while this runs is kept too, also when the run is cancelled
-        now = load_existing_assignment(cfg.output_dir, book_id)
-        if now is not None:
-            mark_hand_picks(plan, now, before=cast_before)
-        save_run_plan(cfg.output_dir, plan)
+        with CAST_LOCK:
+            now = load_existing_assignment(cfg.output_dir, book_id)
+            for r in all_rows:  # marked afresh each time: a pick may have been taken back
+                r.keep_current = kept_before[r.character_id]
+            if now is not None:
+                mark_hand_picks(plan, now, before=cast_before)
+            save_run_plan(cfg.output_dir, plan)
 
     library = VoiceLibrary(cfg.voices_dir)
     keep_engine = default_clone_engine(cfg)  # Breeze where it is set up, else Qwen
@@ -272,15 +282,17 @@ def run_design_cast(
         if todo:
             gpu.free_all()  # VoiceDesign was held across rows; nothing renders with it
 
-    base = load_existing_assignment(cfg.output_dir, book_id)
-    if base is None:
-        # nothing saved yet: "keep current voice" means the quick Kokoro draft
-        report, _warnings = load_report(cfg.books_dir / book_id)
-        base = draft_assignment(
-            report, library, default_preset=cfg.kokoro_default_voice, strategy="smart"
-        )
-    assignment = write_assignment(plan, base, library)
-    save_assignment(assignment, cfg.output_dir)
+    with CAST_LOCK:  # a voice picked since the last row is marked here, or saved after this
+        save_progress()
+        base = load_existing_assignment(cfg.output_dir, book_id)
+        if base is None:
+            # nothing saved yet: "keep current voice" means the quick Kokoro draft
+            report, _warnings = load_report(cfg.books_dir / book_id)
+            base = draft_assignment(
+                report, library, default_preset=cfg.kokoro_default_voice, strategy="smart"
+            )
+        assignment = write_assignment(plan, base, library)
+        save_assignment(assignment, cfg.output_dir)
     progress(f"cast {sum(1 for r in plan.rows if not r.keep_current)} characters")
     return plan, assignment
 
@@ -289,7 +301,7 @@ def keep_other_take(
     cfg, book_id: str, character_id: str, take: int
 ) -> tuple[CastPlan, VoiceAssignment]:
     """Swap one designed row to another of its takes (no GPU) and re-point who uses it."""
-    plan = load_plan(cfg.output_dir, book_id)
+    plan = load_plan(cfg.output_dir, book_id, VoiceLibrary(cfg.voices_dir))
     if plan is None:
         raise ServiceError(f"no cast plan for {book_id!r}")
     row = (

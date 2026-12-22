@@ -205,7 +205,7 @@ def assign(
     except (OSError, ValueError):
         cast_before = None  # damaged; --reset is how it gets repaired
     path = save_assignment(assignment, out_dir)
-    note_saved_cast(out_dir, cast_before, assignment)
+    note_saved_cast(out_dir, cast_before, assignment, lib)
 
     click.echo(f"stage: {assignment.stage.value}  narrator: {assignment.narrator_voice_id}")
     for char in report.registry.characters:

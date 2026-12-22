@@ -12,6 +12,7 @@ import {
   manualPicks,
   resetLosses,
   slugify,
+  mergeCasting,
 } from "./casting";
 
 const server: VoiceAssignment = {
@@ -199,5 +200,23 @@ describe("proposalMatchesSaved", () => {
     expect(proposalMatchesSaved(server, null, opts)).toBe(false);
     expect(proposalMatchesSaved(server, server, { ...opts, wouldCreate: ["x_auto"] })).toBe(false);
     expect(proposalMatchesSaved(server, server, { ...opts, recast: true })).toBe(false);
+  });
+});
+
+describe("mergeCasting", () => {
+  const cast = (assignments: Record<string, string>): VoiceAssignment => ({
+    schema_version: 1,
+    book_id: "b",
+    stage: "draft",
+    narrator_voice_id: "n",
+    assignments,
+    thought_voice_id: null,
+    created_at: "2026-12-21",
+  });
+
+  it("keeps a pick for a character that had no voice, and drops one that was removed", () => {
+    const base = cast({ kim: "k1", gone: "g1" });
+    const local = { ...castingFromServer(base), map: { kim: "k1", gone: "mine", fresh: "f1" } };
+    expect(mergeCasting(base, cast({ kim: "k2" }), local).map).toEqual({ kim: "k2", fresh: "f1" });
   });
 });

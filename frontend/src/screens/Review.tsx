@@ -151,6 +151,11 @@ export function Review() {
       return cur && base?.book_id === a.book_id ? mergeCasting(base, a, cur) : castingFromServer(a);
     });
   }, [assignment.data]);
+  /** Take a freshly drafted cast over any unsaved edits, unless the page moved to another book
+      while it was being made. */
+  const replaceCasting = (a: VoiceAssignment) => {
+    if (castBase.current?.book_id === a.book_id) setCasting(castingFromServer(a));
+  };
   const castingDirty = useMemo(
     () => (assignment.data && casting ? castingDiffers(assignment.data, casting) : false),
     [assignment.data, casting],
@@ -896,7 +901,7 @@ export function Review() {
                       },
                       {
                         onSuccess: (d) => {
-                          setCasting(castingFromServer(d.assignment)); // replaces unsaved edits, as the panel says
+                          replaceCasting(d.assignment); // unsaved edits go, as the panel says
                           // the next AI apply's progress estimate (only a finished one counts)
                           if (useLlm) rememberAiApply((performance.now() - started) / 1000);
                           closeSuggest();
@@ -1211,7 +1216,7 @@ export function Review() {
             // the reset starts over with the collision-free caster (the hash one is CLI-only now)
             draftCast.mutate(
               { strategy: "smart", stage: savedStage, keep_existing: false },
-              { onSuccess: (d) => setCasting(castingFromServer(d.assignment)) }, // unsaved edits go too
+              { onSuccess: (d) => replaceCasting(d.assignment) }, // unsaved edits go too
             );
           }}
           onClose={() => setResetOpen(false)}

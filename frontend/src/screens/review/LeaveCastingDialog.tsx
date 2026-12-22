@@ -16,9 +16,10 @@ export function LeaveCastingDialog({
     <TalkDialog
       title="Save your casting?"
       onClose={onStay}
+      dismissable={!saving} // once the save is on its way, it decides
       footer={
         <>
-          <button className="key quiet" onClick={onStay}>
+          <button className="key quiet" disabled={saving} onClick={onStay}>
             stay here
           </button>
           <button className="key danger" disabled={saving} onClick={onDiscard}>

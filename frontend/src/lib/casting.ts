@@ -20,6 +20,10 @@ export function mergeCasting(base: VoiceAssignment, server: VoiceAssignment, loc
   for (const [id, now] of Object.entries(server.assignments)) {
     map[id] = id in local.map ? pick(local.map[id], base.assignments[id], now) : now;
   }
+  // picks for characters the server copy never had a voice for (found since the last cast)
+  for (const [id, mine] of Object.entries(local.map)) {
+    if (!(id in map) && !(id in base.assignments)) map[id] = mine;
+  }
   return {
     narrator: pick(local.narrator, base.narrator_voice_id, server.narrator_voice_id),
     thought: pick(local.thought, base.thought_voice_id, server.thought_voice_id),

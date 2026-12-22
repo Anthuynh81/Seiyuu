@@ -192,7 +192,7 @@ def test_keep_current_rows_and_a_shared_narrator(described):
         ),
         cfg.output_dir,
     )
-    plan = load_plan(cfg.output_dir, BOOK)
+    plan = _load(cfg)  # as the PUT route does
     plan = apply_updates(
         plan,
         [
@@ -271,11 +271,15 @@ def _recast(cfg, **changes):
         update={"narrator_voice_id": narrator, "assignments": {**before.assignments, **changes}}
     )
     save_assignment(after, cfg.output_dir)
-    note_saved_cast(cfg.output_dir, before, after)
+    note_saved_cast(cfg.output_dir, before, after, VoiceLibrary(cfg.voices_dir), by_user=True)
+
+
+def _load(cfg):
+    return load_plan(cfg.output_dir, BOOK, VoiceLibrary(cfg.voices_dir))
 
 
 def _kept(cfg):
-    plan = load_plan(cfg.output_dir, BOOK)
+    plan = _load(cfg)
     return {r.character_id for r in [plan.narrator, *plan.rows] if r.keep_current}
 
 
@@ -339,6 +343,7 @@ def test_unticking_a_hand_pick_lasts_and_gives_the_designed_voice(described):
     cfg = described
     plan, designed, _ = _design(cfg)
     _recast(cfg, staff=_my_pick(cfg))
+    assert _kept(cfg) == {"staff"}
     untick = RowUpdate(character_id="staff", keep_current=False)
     save_plan(cfg.output_dir, apply_updates(load_plan(cfg.output_dir, BOOK), [untick]))
     _recast(cfg)  # another save that changes nothing about them
@@ -350,6 +355,7 @@ def test_moving_back_to_the_designed_voice_unticks(described):
     cfg = described
     _, designed, _ = _design(cfg)
     _recast(cfg, staff=_my_pick(cfg))
+    assert _kept(cfg) == {"staff"}
     _recast(cfg, staff=designed.assignments["staff"])
     assert _kept(cfg) == set()
 
@@ -369,6 +375,66 @@ def test_a_voice_picked_while_designing_is_kept(described):
 
     _, cast, _ = _design(cfg, check_cancel=pick_midway)
     assert cast.assignments["staff"] == pick and _kept(cfg) == {"staff"}
+
+
+def test_a_voice_picked_as_the_designer_finishes_is_kept(described):
+    cfg = described
+    _design(cfg)
+    kim = RowUpdate(character_id="kim", description="A gruff voice.")
+    save_plan(cfg.output_dir, apply_updates(load_plan(cfg.output_dir, BOOK), [kim]))
+    pick = _my_pick(cfg)
+    gpu = Gpu()
+    unload = gpu.free_all
+
+    def pick_during_unload():  # after the last row was saved, before the cast is written
+        unload()
+        _recast(cfg, kim=pick)
+
+    gpu.free_all = pick_during_unload
+    _, cast = run_design_cast(cfg, BOOK, engine=Designer(), validator=Checker(), gpu=gpu)
+    assert cast.assignments["kim"] == pick and _kept(cfg) == {"kim"}
+
+
+def test_a_pick_taken_back_while_designing_leaves_no_tick(described):
+    cfg = described
+    _, before, _ = _design(cfg)
+    rows = [
+        RowUpdate(character_id="kim", description="A gruff voice."),
+        RowUpdate(character_id=NARRATOR_ROW, description="A slow, low voice."),
+    ]
+    save_plan(cfg.output_dir, apply_updates(load_plan(cfg.output_dir, BOOK), rows))
+    pick, calls = _my_pick(cfg), []
+
+    def change_mind():
+        calls.append(1)
+        if len(calls) == 1:
+            _recast(cfg, staff=pick)
+        elif len(calls) == 4:  # the narrator's row is done and saved
+            assert _kept(cfg) == {"staff"}
+            _recast(cfg, staff=before.assignments["staff"])
+
+    _design(cfg, check_cancel=change_mind)
+    assert len(calls) >= 4 and _kept(cfg) == set()
+
+
+def test_an_old_plan_with_an_edited_row_still_designs_it(described):
+    cfg = described
+    _, before, _ = _design(cfg)
+    staff = RowUpdate(character_id="staff", description="A sleepy clerk.")
+    plan = apply_updates(load_plan(cfg.output_dir, BOOK), [staff])
+    save_plan(cfg.output_dir, plan.model_copy(update={"picks_marked": False}))
+    assert _kept(cfg) == set()  # still cast with its earlier designed voice: not a pick
+    _, cast, engine = _design(cfg)
+    assert len(engine.designs) == 1
+    assert cast.assignments["staff"] != before.assignments["staff"]
+
+
+def test_choosing_the_quick_draft_voice_yourself_is_a_pick(described):
+    cfg = described
+    _design(cfg)
+    auto = _my_pick(cfg, "staff_auto")
+    _recast(cfg, staff=auto)
+    assert _design(cfg)[1].assignments["staff"] == auto
 
 
 def test_describing_a_cast_that_already_has_picks_marks_them(tmp_path):

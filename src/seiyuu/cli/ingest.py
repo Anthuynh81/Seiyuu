@@ -170,7 +170,7 @@ def _convert_multivoice(
     except ServiceError as exc:
         raise click.ClickException(str(exc)) from exc
     save_assignment(assignment, out_dir)
-    note_saved_cast(out_dir, existing, assignment)
+    note_saved_cast(out_dir, existing, assignment, lib)
     click.echo(
         f"narrator {assignment.narrator_voice_id}, {len(assignment.assignments)} character voices"
     )

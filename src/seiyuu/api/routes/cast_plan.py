@@ -35,13 +35,14 @@ from seiyuu.repository import JobKind
 from seiyuu.services import ServiceError
 from seiyuu.services.cast_plan import apply_delivery, apply_updates, load_plan, save_plan
 from seiyuu.services.llm_advisory import resolve_advisory
+from seiyuu.voices import VoiceLibrary
 
 router = APIRouter(tags=["cast-plan"])
 
 
 def _plan_or_404(cfg, book_id: str):
     try:
-        plan = load_plan(cfg.output_dir, book_id)
+        plan = load_plan(cfg.output_dir, book_id, VoiceLibrary(cfg.voices_dir))
     except ValueError as exc:  # pydantic ValidationError: a corrupt file
         raise ApiError(500, "corrupt_artifact", f"cast_plan.json for {book_id!r}: {exc}") from exc
     if plan is None:

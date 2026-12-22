@@ -2731,6 +2731,34 @@ describe("Review: unsaved casting", () => {
     expect(sent.assignments.alice).toBe("v-narr");
   });
 
+  it("a draft that finishes after switching books does not touch the other book's cast", async () => {
+    const { user, server, router } = await editAlice();
+    registerBook(server, "b2", "Second");
+    const other = { ...ASSIGNMENT, book_id: "b2", assignments: { alice: "v-bob", bob: "v-bob" } };
+    server.get("/api/books/b2/assignment", other).get("/api/settings", { kokoro_default_voice: "af_heart" });
+    let reply = () => {};
+    const waiting = new Promise<void>((r) => (reply = r));
+    server.on("POST", "/api/books/b1/assignment/draft", async () => {
+      await waiting;
+      return jsonResponse({ assignment: ASSIGNMENT, created_voice_ids: [], edit_warnings: [] });
+    });
+    await user.click(screen.getByRole("button", { name: "reset cast…" }));
+    await user.click(
+      await within(await screen.findByRole("dialog")).findByRole("button", { name: "reset cast" }),
+    );
+    act(() => void router.navigate("/review?book=b2"));
+    await user.click(await screen.findByRole("button", { name: "leave without saving" }));
+    const aliceVoice = async () =>
+      within(await screen.findByRole("row", { name: /Alice/ })).findByRole("button", { name: /auto:Bob · kokoro/ });
+    await aliceVoice();
+    await act(async () => {
+      reply();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    await aliceVoice();
+    expect(await picker(/^saved ✓$/)).toBeInTheDocument();
+  });
+
   it("using a designed take replaces an unsaved pick for that character", async () => {
     const { user, server, setServer } = await editAlice();
     const planRow = {

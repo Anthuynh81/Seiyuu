@@ -45,6 +45,7 @@ from seiyuu.services import (
     suggest_assignment,
     undo_edit,
 )
+from seiyuu.services.assignment import CAST_LOCK
 from seiyuu.services.cast_plan import note_saved_cast
 from seiyuu.services.llm_advisory import resolve_advisory, run_cast_hints
 from seiyuu.settings import Settings
@@ -217,12 +218,19 @@ def _saved_cast(cfg: Settings, book_id: str) -> VoiceAssignment | None:
 
 
 def _note_picks(
-    request: Request, cfg: Settings, before: VoiceAssignment | None, assignment: VoiceAssignment
+    request: Request,
+    cfg: Settings,
+    before: VoiceAssignment | None,
+    assignment: VoiceAssignment,
+    *,
+    by_user: bool,
 ) -> None:
     """Mark new hand picks in the cast plan. Call it after the voices mutex is released: plan
     writers take the enqueue mutex first."""
     with request.app.state.enqueue_mutex:
-        note_saved_cast(cfg.output_dir, before, assignment)
+        note_saved_cast(
+            cfg.output_dir, before, assignment, VoiceLibrary(cfg.voices_dir), by_user=by_user
+        )
 
 
 @router.post(
@@ -277,10 +285,11 @@ def draft(
             )
         except (ServiceError, ValueError) as exc:  # unknown character/voice, exhausted pool
             raise ApiError(422, "invalid", str(exc)) from exc
-        cast_before = _saved_cast(cfg, book_id)
-        save_assignment(assignment, cfg.output_dir)
+        with CAST_LOCK:
+            cast_before = _saved_cast(cfg, book_id)
+            save_assignment(assignment, cfg.output_dir)
         created = sorted(_existing_voice_ids(cfg) - before)
-    _note_picks(request, cfg, cast_before, assignment)
+    _note_picks(request, cfg, cast_before, assignment, by_user=False)
     return AssignmentDraftResponse(
         assignment=assignment, created_voice_ids=created, edit_warnings=warnings
     )
@@ -378,7 +387,8 @@ def write_assignment(
             assignments=body.assignments,
             thought_voice_id=body.thought_voice_id,
         )
-        cast_before = _saved_cast(cfg, book_id)
-        save_assignment(assignment, cfg.output_dir)
-    _note_picks(request, cfg, cast_before, assignment)
+        with CAST_LOCK:
+            cast_before = _saved_cast(cfg, book_id)
+            save_assignment(assignment, cfg.output_dir)
+    _note_picks(request, cfg, cast_before, assignment, by_user=True)
     return assignment

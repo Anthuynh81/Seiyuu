@@ -5,6 +5,7 @@ deterministic: each character gets an auto-blend voice keyed by its character id
 re-running reproduces the same draft voices and therefore the same segment cache keys.
 """
 
+import threading
 from pathlib import Path
 from typing import NamedTuple
 
@@ -77,6 +78,12 @@ def _auto_voice_meta(
         source="auto_cast",
         **common,
     )
+
+
+# Held around "read the saved cast, then write it" by whoever may run beside the design job
+# (API routes, the job itself), so neither writes over a voice the other just saved. Taken last:
+# never acquire another lock while holding it.
+CAST_LOCK = threading.RLock()
 
 
 class KeptCast(NamedTuple):
