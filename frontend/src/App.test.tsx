@@ -220,6 +220,7 @@ describe("App", () => {
     server.get("/api/jobs/j1", { ...j1, state: "failed", is_terminal: true, error: "interrupted: server stopped mid-job" });
 
     const queryClient = makeQueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     renderWithProviders(<App />, { queryClient });
     expect(await screen.findByText("Night Train · Finding the speakers")).toBeInTheDocument();
     await waitFor(() => expect(queryClient.getQueryData(["jobs", "recent"])).toBeDefined());
@@ -234,5 +235,7 @@ describe("App", () => {
     expect(await within(notices).findByText("Couldn't find the speakers in Night Train")).toBeInTheDocument();
     expect(within(notices).getByText("Seiyuu was closed while this was running.")).toBeInTheDocument();
     expect(recentCalls()).toBeGreaterThan(before);
+    // a design that finished this way must stop reading as "being made"
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["designs"] });
   });
 });

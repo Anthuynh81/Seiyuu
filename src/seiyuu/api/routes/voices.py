@@ -32,6 +32,8 @@ from seiyuu.api.schemas import (
     AuditionOut,
     AuditionRequest,
     BlendVoiceCreate,
+    CloneDraftOut,
+    CloneDraftSave,
     ClonedVoiceOut,
     CloudSlotOut,
     CloudSlotsOut,
@@ -55,6 +57,17 @@ from seiyuu.normalize import normalize_text, profile_for
 from seiyuu.render.models import RenderManifest
 from seiyuu.repository import Job, JobKind, JobState
 from seiyuu.services import ServiceError, delete_voice, voice_references
+from seiyuu.services.clone_draft import (
+    AUDITION_NAME,
+    DraftNotFound,
+    create_draft,
+    discard_draft,
+    draft_library,
+    draft_voice_id,
+    publish_reference,
+    purge_old_drafts,
+    save_draft,
+)
 from seiyuu.services.clone_transcript import (
     TRANSCRIPT_ENGINES,
     CloneRefused,
@@ -77,7 +90,6 @@ from seiyuu.voices import (
     canonical_recipe,
     ensure_cloud_voice,
     render_voice_args,
-    sha256_file,
 )
 from seiyuu.voices.cloud import REGISTRY_NAME
 
@@ -114,7 +126,7 @@ def _load_or_404(library: VoiceLibrary, voice_id: str) -> VoiceMeta:
 
 
 def _audition_path(library: VoiceLibrary, voice_id: str) -> Path:
-    return library.dir_for(voice_id) / "audition.wav"
+    return library.dir_for(voice_id) / AUDITION_NAME
 
 
 def _voice_out(library: VoiceLibrary, meta: VoiceMeta) -> VoiceOut:
@@ -303,6 +315,65 @@ def _purge_cached_segments(output_dir: Path, voice_id: str) -> int:
     return removed
 
 
+def _require_consent(consent: bool, attested_by: str) -> str:
+    """Who attests, stripped; no clone (saved or draft) is made without it."""
+    if not consent:
+        raise ApiError(
+            422,
+            "invalid",
+            "cloning requires consent=true: you must hold the rights/permission "
+            "to clone this voice",
+        )
+    if not attested_by.strip():
+        raise ApiError(
+            422, "invalid", "attested_by is required: who is making the consent attestation"
+        )
+    return attested_by.strip()
+
+
+@contextmanager
+def _staged_clip(cfg, file: UploadFile) -> Iterator[Path]:
+    """The uploaded reference clip on disk, size-capped, removed again afterwards."""
+    upload_dir = cfg.data_dir / "uploads" / secrets.token_hex(8)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    staged = upload_dir / "reference-upload"
+    try:
+        size = 0
+        with staged.open("wb") as out:
+            while chunk := file.file.read(_UPLOAD_CHUNK):
+                size += len(chunk)
+                if size > cfg.max_upload_bytes:
+                    raise ApiError(
+                        413,
+                        "payload_too_large",
+                        f"upload exceeds the {cfg.max_upload_bytes}-byte limit",
+                    )
+                out.write(chunk)
+        if size == 0:
+            raise ApiError(422, "invalid", "empty reference upload")
+        yield staged
+    finally:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+
+
+def _transcript_for(
+    request: Request, clip: Path, provided: str | None, engine: str
+) -> CloneTranscript | None:
+    """What the clone binds as the clip's words. Qwen clones closer from the clip AND its
+    transcript (ICL); Breeze clones no other way. Whisper runs on the shared CPU aligner, so
+    call this before taking the voices mutex: it is the slow part and touches no library state."""
+    if engine not in TRANSCRIPT_ENGINES:
+        return None
+    aligner = request.app.state.aligner
+    try:
+        with request.app.state.align_lock:
+            return choose_transcript(
+                clip, provided=provided, transcribe=aligner.transcribe_clip, engine=engine
+            )
+    except CloneRefused as exc:  # Breeze, and no transcript to bind: nothing is saved
+        raise ApiError(422, "invalid", str(exc)) from exc
+
+
 @router.post("/voices/clone", response_model=ClonedVoiceOut, status_code=201)
 def clone_voice(
     request: Request,
@@ -326,58 +397,15 @@ def clone_voice(
     preserved exactly: copy -> hash the COPY -> publish atomically -> purge stale conds
     -> save meta, so the attestation provably describes the bytes the library serves and
     a failed copy can never leave an attested meta over missing audio."""
-    if not consent:
-        raise ApiError(
-            422,
-            "invalid",
-            "cloning requires consent=true: you must hold the rights/permission "
-            "to clone this voice",
-        )
-    if not attested_by.strip():
-        raise ApiError(
-            422, "invalid", "attested_by is required: who is making the consent attestation"
-        )
+    attested_by = _require_consent(consent, attested_by)
     library = VoiceLibrary(cfg.voices_dir)
     vid = voice_id or library.new_voice_id(name)
     _check_voice_id(vid)
     if engine is None:
         engine = default_clone_engine(cfg)  # Breeze where it is set up, else Qwen
 
-    upload_dir = cfg.data_dir / "uploads" / secrets.token_hex(8)
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    staged = upload_dir / "reference-upload"
-    try:
-        size = 0
-        with staged.open("wb") as out:
-            while chunk := file.file.read(_UPLOAD_CHUNK):
-                size += len(chunk)
-                if size > cfg.max_upload_bytes:
-                    raise ApiError(
-                        413,
-                        "payload_too_large",
-                        f"upload exceeds the {cfg.max_upload_bytes}-byte limit",
-                    )
-                out.write(chunk)
-        if size == 0:
-            raise ApiError(422, "invalid", "empty reference upload")
-
-        # Qwen clones closer from the clip AND its transcript (ICL); Breeze clones no other
-        # way. Whisper runs on the shared CPU aligner, before the voices mutex: it is the slow
-        # part and touches no library state.
-        chosen: CloneTranscript | None = None
-        if engine in TRANSCRIPT_ENGINES:
-            aligner = request.app.state.aligner
-            try:
-                with request.app.state.align_lock:
-                    chosen = choose_transcript(
-                        staged,
-                        provided=transcript,
-                        transcribe=aligner.transcribe_clip,
-                        engine=engine,
-                    )
-            except CloneRefused as exc:  # Breeze, and no transcript to bind: nothing is saved
-                raise ApiError(422, "invalid", str(exc)) from exc
-
+    with _staged_clip(cfg, file) as staged:
+        chosen = _transcript_for(request, staged, transcript, engine)
         with request.app.state.voices_mutex:
             exists = library.meta_path(vid).is_file() or library.reference_path(vid).is_file()
             if exists and not replace:
@@ -411,14 +439,10 @@ def clone_voice(
                 # paid synthesis keep speaking the previously-attested speaker
                 _drop_cloud_handle(cfg, vid)
             ref_path = library.reference_path(vid)
-            ref_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = ref_path.with_name("reference.wav.part")
-            shutil.copyfile(staged, tmp)
             attestation = ConsentAttestation(
-                attested_by=attested_by.strip(),
-                reference_sha256=sha256_file(tmp),  # hash the COPY: consent binds to it
+                attested_by=attested_by,
+                reference_sha256=publish_reference(staged, ref_path),  # the published copy's
             )
-            os.replace(tmp, ref_path)
             # conds derived from the OLD reference must never speak again (their filename
             # embeds the ref hash, so they are unreachable anyway — removing them is hygiene)
             for stale in ref_path.parent.glob("conds_*.pt"):
@@ -455,8 +479,6 @@ def clone_voice(
         response.headers["Location"] = f"/api/voices/{vid}"
         out = _voice_out(library, library.load(vid))
         return ClonedVoiceOut(**out.model_dump(), clone_note=chosen.note if chosen else None)
-    finally:
-        shutil.rmtree(upload_dir, ignore_errors=True)
 
 
 @router.get("/voices/{voice_id}", response_model=VoiceDetailOut)
@@ -702,6 +724,7 @@ def borrow_and_synthesize(
 
 @contextmanager
 def _synthesize_voice(
+    library: VoiceLibrary,
     voice_id: str,
     text: str,
     confirm_paid: bool,
@@ -712,12 +735,11 @@ def _synthesize_voice(
     gate,
     broker: BorrowBroker,
 ) -> Iterator[tuple[VoiceMeta, Any, float]]:
-    """One synchronous synthesis in a library voice: the shared body of /audition and
-    /speak, so the two can't drift on consent, refusals, money or the GPU. Yields the
+    """One synchronous synthesis in a voice: the shared body of /audition, /speak and a clone
+    draft's sample, so they can't drift on consent, refusals, money or the GPU. The caller has
+    checked the shape of ``voice_id`` (a draft's differs from a library voice's). Yields the
     voice's meta, the engine's ``AudioFile`` and the cost charged, while the audition slot
     (and the gate, for a GPU engine) is still held, so the caller saves its take under it."""
-    _check_voice_id(voice_id)
-    library = VoiceLibrary(cfg.voices_dir)
     meta = _load_or_404(library, voice_id)
     try:
         library.verify_consent(meta)  # hash-bound for clones; cheap for the rest
@@ -806,6 +828,28 @@ def _synthesize_voice(
         yield meta, audio, cost
 
 
+def _publish_audition(request: Request, library: VoiceLibrary, meta: VoiceMeta, audio) -> None:
+    """Keep a take as the voice's sample, unless the voice changed while it was being spoken."""
+    out_path = _audition_path(library, meta.voice_id)
+    # .part.wav, not .wav.part: libsndfile picks the container from the LAST suffix
+    tmp = out_path.with_name("audition.part.wav")
+    with request.app.state.voices_mutex:
+        # Deleted (or, for a draft, saved) meanwhile: writing would bring its directory back.
+        current = _load_or_404(library, meta.voice_id)
+        # The voice may have moved to another engine while this take was being spoken (the
+        # switch waits for renders, not auditions). Its card must never play the old
+        # engine's sample as the new engine's: drop the take instead of publishing it.
+        if current.engine != meta.engine:
+            raise ApiError(
+                409,
+                "conflict",
+                f"{meta.voice_id!r} moved from {meta.engine} to {current.engine} while this "
+                "sample was being made; audition it again",
+            )
+        audio.save(tmp)
+        os.replace(tmp, out_path)
+
+
 @router.post("/voices/{voice_id}/audition", response_model=AuditionOut)
 def audition(
     voice_id: str,
@@ -817,28 +861,12 @@ def audition(
     gate: GateDep,
     broker: BrokerDep,
 ) -> AuditionOut:
+    _check_voice_id(voice_id)
     library = VoiceLibrary(cfg.voices_dir)
     with _synthesize_voice(
-        voice_id, body.text, body.confirm_paid, request, cfg, registry, store, gate, broker
+        library, voice_id, body.text, body.confirm_paid, request, cfg, registry, store, gate, broker
     ) as (meta, audio, cost):
-        out_path = _audition_path(library, voice_id)
-        # .part.wav, not .wav.part: libsndfile picks the container from the LAST suffix
-        tmp = out_path.with_name("audition.part.wav")
-        audio.save(tmp)
-        with request.app.state.voices_mutex:
-            # The voice may have moved to another engine while this take was being spoken (the
-            # switch waits for renders, not auditions). Its card must never play the old
-            # engine's sample as the new engine's: drop the take instead of publishing it.
-            current = _load_or_404(library, voice_id)
-            if current.engine != meta.engine:
-                tmp.unlink(missing_ok=True)
-                raise ApiError(
-                    409,
-                    "conflict",
-                    f"{voice_id!r} moved from {meta.engine} to {current.engine} while this "
-                    "sample was being made; audition it again",
-                )
-            os.replace(tmp, out_path)
+        _publish_audition(request, library, meta, audio)
         return AuditionOut(
             voice_id=voice_id,
             duration_seconds=round(audio.duration_seconds, 3),
@@ -862,8 +890,10 @@ def speak(
     Local AI Sandbox reads its chat replies aloud through this). Same consent check,
     refusals, money gate and GPU discipline as an audition — the same code — but nothing
     is kept: the voice's audition sample is left alone and no file stays behind."""
+    _check_voice_id(voice_id)
+    library = VoiceLibrary(cfg.voices_dir)
     with _synthesize_voice(
-        voice_id, body.text, body.confirm_paid, request, cfg, registry, store, gate, broker
+        library, voice_id, body.text, body.confirm_paid, request, cfg, registry, store, gate, broker
     ) as (_meta, audio, cost):
         out_dir = cfg.data_dir / "speak"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -891,6 +921,116 @@ def audition_wav(voice_id: str, cfg: SettingsDep) -> FileResponse:
     if not path.is_file():
         raise ApiError(404, "not_found", f"voice {voice_id!r} has never been auditioned")
     return FileResponse(path, media_type="audio/wav", filename=f"{voice_id}_audition.wav")
+
+
+# -- clone drafts: hear a clone before saving it (services/clone_draft.py) ------------------
+
+
+def _draft_or_404(cfg, draft_id: str) -> str:
+    """The draft's voice id. Drafts have routes of their own, so no library route takes one."""
+    try:
+        return draft_voice_id(cfg.voices_dir, draft_id)
+    except DraftNotFound as exc:
+        raise ApiError(404, "not_found", str(exc)) from exc
+
+
+@router.post("/voices/clone/drafts", response_model=CloneDraftOut, status_code=201)
+def create_clone_draft(
+    request: Request,
+    cfg: SettingsDep,
+    file: Annotated[UploadFile, File()],
+    name: Annotated[str, Form(min_length=1, max_length=80)],
+    consent: Annotated[bool, Form()] = False,
+    attested_by: Annotated[str, Form()] = "",
+    transcript: Annotated[str | None, Form(max_length=2000)] = None,
+) -> CloneDraftOut:
+    """Clone a clip without adding it to the library: hear it, then save it or let it go. It is
+    a clone all the same, so it needs the consent every clone needs."""
+    attested_by = _require_consent(consent, attested_by)
+    name = name.strip()
+    if not name:
+        raise ApiError(422, "invalid", "name must not be blank")
+    engine = default_clone_engine(cfg)  # Breeze where it is set up, else Qwen
+    with _staged_clip(cfg, file) as staged:
+        chosen = _transcript_for(request, staged, transcript, engine)
+        with request.app.state.voices_mutex:
+            purge_old_drafts(cfg.voices_dir)
+            draft_id, _meta = create_draft(
+                cfg.voices_dir,
+                staged,
+                name=name,
+                engine=engine,
+                attested_by=attested_by,
+                transcript=chosen.text if chosen else None,
+            )
+    return CloneDraftOut(
+        draft_id=draft_id,
+        name=name,
+        engine=engine,
+        transcript=chosen.text if chosen else None,
+        clone_note=chosen.note if chosen else None,
+    )
+
+
+@router.post("/voices/clone/drafts/{draft_id}/sample", response_model=AuditionOut)
+def sample_clone_draft(
+    draft_id: str,
+    body: AuditionRequest,
+    request: Request,
+    cfg: SettingsDep,
+    registry: RegistryDep,
+    store: StoreDep,
+    gate: GateDep,
+    broker: BrokerDep,
+) -> AuditionOut:
+    voice_id = _draft_or_404(cfg, draft_id)
+    library = draft_library(cfg.voices_dir)
+    with _synthesize_voice(
+        library, voice_id, body.text, body.confirm_paid, request, cfg, registry, store, gate, broker
+    ) as (meta, audio, cost):
+        _publish_audition(request, library, meta, audio)
+        return AuditionOut(
+            voice_id=draft_id,
+            duration_seconds=round(audio.duration_seconds, 3),
+            cost_usd=cost,
+            audition_url=f"/api/voices/clone/drafts/{draft_id}/sample.wav",
+        )
+
+
+@router.get("/voices/clone/drafts/{draft_id}/sample.wav")
+def clone_draft_wav(draft_id: str, cfg: SettingsDep) -> FileResponse:
+    path = _audition_path(draft_library(cfg.voices_dir), _draft_or_404(cfg, draft_id))
+    if not path.is_file():
+        raise ApiError(404, "not_found", f"clone draft {draft_id!r} has no sample yet")
+    return FileResponse(path, media_type="audio/wav", filename=f"draft_{draft_id}_sample.wav")
+
+
+@router.post("/voices/clone/drafts/{draft_id}/save", response_model=ClonedVoiceOut, status_code=201)
+def save_clone_draft(
+    draft_id: str, body: CloneDraftSave, request: Request, response: Response, cfg: SettingsDep
+) -> ClonedVoiceOut:
+    """Make a draft a library voice, with the consent, words and sample it already has."""
+    name = body.name.strip() if body.name is not None else None
+    if name == "":
+        raise ApiError(422, "invalid", "name must not be blank")
+    with request.app.state.voices_mutex:
+        try:
+            meta = save_draft(cfg.voices_dir, draft_id, name=name)
+        except DraftNotFound as exc:
+            raise ApiError(404, "not_found", str(exc)) from exc
+        except ServiceError as exc:  # the files are no longer what consent was given for
+            raise ApiError(409, "consent_invalid", str(exc)) from exc
+    response.headers["Location"] = f"/api/voices/{meta.voice_id}"
+    return ClonedVoiceOut(**_voice_out(VoiceLibrary(cfg.voices_dir), meta).model_dump())
+
+
+@router.delete("/voices/clone/drafts/{draft_id}", status_code=204)
+def delete_clone_draft(draft_id: str, request: Request, cfg: SettingsDep) -> None:
+    with request.app.state.voices_mutex:
+        try:
+            discard_draft(cfg.voices_dir, draft_id)
+        except DraftNotFound as exc:
+            raise ApiError(404, "not_found", str(exc)) from exc
 
 
 # -- cloud slots (read-only by policy while the eviction race stands, sign-off Q6) ---------

@@ -558,6 +558,15 @@ const RULES: Rule[] = [
     }),
   },
   {
+    // casting one character (review.py cast_one) has its own code for the same thing
+    id: "not_cast",
+    codes: ["not_cast"],
+    explain: () => ({
+      summary: "The voices haven't been cast for this book yet.",
+      fix: `Cast them on ${SCREENS.review} first.`,
+    }),
+  },
+  {
     id: "not_built",
     codes: ["stage_prerequisite", "not_found"],
     onlyWithCodes: true,

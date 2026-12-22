@@ -8,6 +8,7 @@ import {
   useAssignment,
   useBook,
   useBooks,
+  useCastPlan,
   useChapterAttribution,
   useCharacters,
   useDraftAssignment,
@@ -41,6 +42,7 @@ import { cliHint, SCREENS, term } from "../lib/glossary";
 import { nextStep } from "../lib/nextStep";
 import { findLine, matchesSpeaker, readLocation, walkToNextCheck } from "../lib/reviewNav";
 import { canPlay, describeEditWarning, mergeSuggestions, type LineTarget } from "../lib/reviewTools";
+import { planRows, voiceBrief } from "./review/castPlan";
 import { CharacterEditor } from "./review/CharacterEditor";
 import { isReviewable, useFrontier, useSpoilerSafe } from "./review/helpers";
 import { LeaveCastingDialog } from "./review/LeaveCastingDialog";
@@ -58,6 +60,7 @@ import { PlayableRow } from "./review/PlayableRow";
 import { ViewMenu } from "./review/ViewMenu";
 import { VoicePicker } from "./review/VoicePicker";
 import { AddVoiceDialog } from "./voices/AddVoiceDialog";
+import { NewVoiceDialog } from "./voices/NewVoiceDialog";
 
 /** "Next to check" progress: idle, walking chapters, or stopped with a plain message. */
 type Walk =
@@ -68,6 +71,15 @@ type Walk =
   /** landed on a line: focus stays on the button, the polite region says where it went */
   | { state: "landed"; message: string };
 const IDLE: Walk = { state: "idle" };
+
+/** Who a new voice is being made for. It carries its book: the window can stay open while the
+    page behind it moves to another one. */
+interface NewVoiceFor {
+  bookId: string;
+  characterId: string; // NARRATOR_ROW for the narrator
+  name: string;
+  gender: string | null;
+}
 
 /* -------------------------------------------------- the screen */
 
@@ -255,10 +267,44 @@ export function Review() {
     [allVoices, tagFilter],
   );
   const voiceById = useMemo(() => new Map(allVoices.map((v) => [v.voice_id, v])), [allVoices]);
-  // "+ new voice for <Name>": the Add voice dialog opens OVER this screen, so the unsaved
-  // casting in `casting` survives; the new voice is cast for that character (still unsaved).
-  const [newVoiceFor, setNewVoiceFor] = useState<CharacterSummary | null>(null);
-  useEffect(() => setNewVoiceFor(null), [bookId]);
+  // "+ new voice for <Name>": the window opens OVER this screen, so the unsaved casting in
+  // `casting` survives. It saves the voice AND casts it on the server, for its own book.
+  const [newVoiceFor, setNewVoiceFor] = useState<NewVoiceFor | null>(null);
+  const openNewVoice = (characterId: string, name: string, gender: string | null) => {
+    if (bookId) setNewVoiceFor({ bookId, characterId, name, gender });
+  };
+  // how they sound, when the book's cast plan says so
+  const voicePlan = useCastPlan(newVoiceFor?.bookId ?? null);
+  const planRow = voicePlan.data && planRows(voicePlan.data).find((r) => r.character_id === newVoiceFor?.characterId);
+  // its "Quick draft (Kokoro)…" link: the Add voice dialog instead, whose voice becomes an
+  // unsaved pick here (so it goes with the book, unlike the window)
+  const [quickDraftFor, setQuickDraftFor] = useState<NewVoiceFor | null>(null);
+  useEffect(() => setQuickDraftFor(null), [bookId]);
+  /** Put a voice on one character (or the narrator) over whatever was picked for them, leaving
+      every other unsaved change alone. */
+  const pickVoice = (characterId: string, voiceId: string) =>
+    setCasting(
+      (cur) =>
+        cur &&
+        (characterId === NARRATOR_ROW
+          ? { ...cur, narrator: voiceId }
+          : { ...cur, map: { ...cur.map, [characterId]: voiceId } }),
+    );
+  // the last voice the window cast, for the status line; true only while they still have it
+  const [justCast, setJustCast] = useState<{ characterId: string; name: string; voiceId: string } | null>(null);
+  useEffect(() => setJustCast(null), [bookId]);
+  const heardCast = (characterId: string, name: string, now: VoiceAssignment) => {
+    // the page may show another book by the time the cast is saved: that book's cast is not this one
+    if (castBase.current?.book_id !== now.book_id) return;
+    const voiceId = characterId === NARRATOR_ROW ? now.narrator_voice_id : now.assignments[characterId];
+    pickVoice(characterId, voiceId);
+    setJustCast({ characterId, name, voiceId });
+    setStaleAfterSave(true);
+  };
+  const stillCast =
+    justCast !== null &&
+    (justCast.characterId === NARRATOR_ROW ? casting?.narrator : casting?.map[justCast.characterId]) ===
+      justCast.voiceId;
   const toggleTag = (t: string) =>
     setTagFilter((cur) => (cur.includes(t) ? cur.filter((x) => x !== t) : [...cur, t]));
 
@@ -936,6 +982,15 @@ export function Review() {
                   )}
                 </div>
               )}
+              {/* always mounted, so screen readers hear it arrive */}
+              <div aria-live="polite">
+                {justCast && stillCast && (
+                  <div className="caststrip text-[11.5px] text-ok">
+                    {voiceById.get(justCast.voiceId)?.name ?? "The new voice"} is now{" "}
+                    {justCast.characterId === NARRATOR_ROW ? "the narrator" : justCast.name}'s voice.
+                  </div>
+                )}
+              </div>
               {staleAfterSave && !castingDirty && book.data?.status.rendered && (
                 <div className="caststrip flex-wrap gap-2 text-[11px]">
                   <span className="tag">audio is stale</span>
@@ -977,6 +1032,8 @@ export function Review() {
                           onChange={(v) => v && setCasting({ ...casting, narrator: v })}
                           voices={filteredVoices}
                           pool={allVoices}
+                          newVoiceFor="the narrator"
+                          onNewVoice={() => openNewVoice(NARRATOR_ROW, "Narrator", null)}
                         />
                       )
                     }
@@ -1018,7 +1075,7 @@ export function Review() {
                             voices={filteredVoices}
                             pool={allVoices}
                             newVoiceFor={c.name}
-                            onNewVoice={() => setNewVoiceFor(c)}
+                            onNewVoice={() => openNewVoice(c.id, c.name, c.gender)}
                           />
                         ) : (
                           <span className="mono text-ink-3">—</span>
@@ -1223,16 +1280,31 @@ export function Review() {
         />
       )}
       {newVoiceFor && (
-        <AddVoiceDialog
-          prefill={{
-            forCharacter: newVoiceFor.name,
-            gender: genderLabel(newVoiceFor.gender),
+        <NewVoiceDialog
+          forCharacter={{
+            bookId: newVoiceFor.bookId,
+            characterId: newVoiceFor.characterId,
+            name: newVoiceFor.name,
+            description: planRow ? voiceBrief(planRow) : undefined,
           }}
-          // functional update: the dialog may have been open across other casting changes
-          onCreated={(v) =>
-            setCasting((cur) => (cur ? { ...cur, map: { ...cur.map, [newVoiceFor.id]: v.voice_id } } : cur))
+          onCast={(id, now) => heardCast(id, newVoiceFor.name, now)}
+          onQuickDraft={
+            // an unsaved pick only makes sense on the book it is for
+            newVoiceFor.bookId === bookId
+              ? () => {
+                  setQuickDraftFor(newVoiceFor);
+                  setNewVoiceFor(null);
+                }
+              : undefined
           }
           onClose={() => setNewVoiceFor(null)}
+        />
+      )}
+      {quickDraftFor && (
+        <AddVoiceDialog
+          prefill={{ forCharacter: quickDraftFor.name, gender: genderLabel(quickDraftFor.gender) }}
+          onCreated={(v) => pickVoice(quickDraftFor.characterId, v.voice_id)}
+          onClose={() => setQuickDraftFor(null)}
         />
       )}
     </section>

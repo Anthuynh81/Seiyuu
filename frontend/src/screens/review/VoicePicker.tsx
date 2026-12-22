@@ -3,7 +3,7 @@ import { TalkSelect } from "../../components/Select";
 import { NONE } from "./helpers";
 
 /** Option key for "+ new voice for <Name>": never a voice id, never selected — choosing it
-    opens the Add voice dialog instead of changing the pick. */
+    opens the New voice window instead of changing the pick. */
 const NEW_VOICE = "__new_voice__";
 
 export function VoicePicker({
@@ -21,7 +21,7 @@ export function VoicePicker({
   /** the unfiltered list — keeps the assigned voice visible when a tag filter hides it */
   pool?: VoiceOut[];
   allowOwn?: boolean; // the thought-voice "speaker's own" option
-  /** the character's name: adds "+ new voice for <name>" (with onNewVoice) */
+  /** the character's name, or "the narrator": adds "+ new voice for <name>" (with onNewVoice) */
   newVoiceFor?: string;
   onNewVoice?: () => void;
 }) {

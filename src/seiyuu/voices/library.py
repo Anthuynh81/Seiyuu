@@ -23,6 +23,11 @@ def sha256_file(path: Path) -> str:
 
 
 _SLUG = re.compile(r"[^a-z0-9]+")
+DRAFTS_DIR = "_drafts"  # voices_dir/_drafts/{id}/: clones being tried out, never listed
+
+
+def is_draft_voice_id(voice_id: str) -> bool:
+    return voice_id.startswith(f"{DRAFTS_DIR}/")
 
 
 class VoiceLibraryError(Exception):
@@ -34,8 +39,13 @@ def slugify(name: str) -> str:
 
 
 class VoiceLibrary:
-    def __init__(self, voices_dir: Path) -> None:
+    """``drafts=True`` also loads clone drafts (``services/clone_draft.py``), which live one level
+    deeper. Everyone else is refused one: a draft is deleted within a day, so nothing may be cast
+    on it or rendered with it."""
+
+    def __init__(self, voices_dir: Path, *, drafts: bool = False) -> None:
         self.voices_dir = Path(voices_dir)
+        self._drafts = drafts
 
     def dir_for(self, voice_id: str) -> Path:
         return self.voices_dir / voice_id
@@ -48,6 +58,8 @@ class VoiceLibrary:
 
     def load(self, voice_id: str) -> VoiceMeta:
         path = self.meta_path(voice_id)
+        if is_draft_voice_id(voice_id) and not self._drafts:
+            raise VoiceLibraryError(f"voice {voice_id!r} is an unsaved clone draft; save it first")
         if not path.is_file():
             raise VoiceLibraryError(f"voice {voice_id!r} not found at {path}")
         meta = VoiceMeta.model_validate_json(path.read_text(encoding="utf-8"))

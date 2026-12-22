@@ -44,7 +44,6 @@ function JobCompletionWatcher() {
           "voices",
           "characters",
           "castPlan", // a finished describe/design-cast job rewrites the cast plan
-          "designs",
         ];
         for (const key of finished) {
           qc.invalidateQueries({ queryKey: [key] });
@@ -74,6 +73,9 @@ function JobCompletionWatcher() {
         // a failed fetch only delays the notice to the next window refresh
       });
       qc.invalidateQueries({ queryKey: ["jobs", "shelf"] });
+      // here and not with the count drop above: another job queued in the same tick would hide
+      // that a design finished, and its voice would keep reading as "being made"
+      qc.invalidateQueries({ queryKey: ["designs"] });
     }
   }, [liveIds, qc]);
   return null;

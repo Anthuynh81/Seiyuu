@@ -64,19 +64,22 @@ export interface AuditionFlow {
 
     `text` is the line to speak (omitted: the server's default sentence). `autoplay` plays each
     new take through one shared element (the compact ▶ keys); without it the caller renders
-    its own <audio> from `takeUrl`. */
+    its own <audio> from `takeUrl`. `url` is where the sample is made, and with ".wav" where it
+    is heard; omitted, the library voice's own audition. */
 export function useAuditionFlow({
   voiceId,
   engine,
   text,
   autoplay = false,
+  url = `/api/voices/${voiceId}/audition`,
 }: {
   voiceId: string;
   engine: string;
   text?: string;
   autoplay?: boolean;
+  url?: string;
 }): AuditionFlow {
-  const audition = useAudition(voiceId, text);
+  const audition = useAudition(url, text);
   const warmup = useWarmup();
   const qc = useQueryClient();
   const [warmupJobId, setWarmupJobId] = useState<string | null>(null);
@@ -86,7 +89,7 @@ export function useAuditionFlow({
   // the voice it was made for: the autoplay effect keys on this alone, so it can never run with a
   // stale take (a second ▶ replaying the first take) or pair a new voice with an old take.
   // Date.now() inline in the src would mint a new URL every parent re-render (the 2s job poll).
-  const [take, setTake] = useState<{ voiceId: string; t: number } | null>(null);
+  const [take, setTake] = useState<{ url: string; t: number } | null>(null);
 
   // a different voice (a picker change) or a different line starts from a clean slate: the old
   // refusal, take or download belongs to the old pair
@@ -95,7 +98,7 @@ export function useAuditionFlow({
     resetAudition();
     setTake(null);
     setWarmupJobId(null);
-  }, [voiceId, text, resetAudition]);
+  }, [url, text, resetAudition]);
 
   const err: Error | null = audition.error ?? null;
   const apiErr = err instanceof ApiError ? err : null;
@@ -105,7 +108,7 @@ export function useAuditionFlow({
     audition.mutate(confirmPaid, {
       onSuccess: () => {
         borrowRetries.current = 0;
-        setTake({ voiceId, t: Date.now() });
+        setTake({ url, t: Date.now() });
       },
     });
   useEffect(() => {
@@ -130,7 +133,7 @@ export function useAuditionFlow({
   const elRef = useRef<HTMLAudioElement | null>(null);
   useEffect(() => {
     if (!autoplay || !take) return;
-    const el = new Audio(`/api/voices/${take.voiceId}/audition.wav?t=${take.t}`);
+    const el = new Audio(`${take.url}.wav?t=${take.t}`);
     nowPlaying?.pause();
     nowPlaying = el;
     elRef.current = el;
@@ -180,7 +183,7 @@ export function useAuditionFlow({
     start,
     retryBorrow: () => start(audition.variables ?? false),
     dismiss: () => audition.reset(),
-    takeUrl: take ? `/api/voices/${take.voiceId}/audition.wav?t=${take.t}` : null,
+    takeUrl: take ? `${take.url}.wav?t=${take.t}` : null,
     playing,
     stop: () => {
       elRef.current?.pause();

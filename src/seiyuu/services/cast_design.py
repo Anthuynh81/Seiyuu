@@ -141,6 +141,7 @@ def _design_row(
             text=text,
             takes=row.takes,
             designer=designer,
+            origin="cast",  # never listed as a voice waiting for the user to pick a take
         )
         row.design_id = record.design_id
     directory = design_dir(data_dir, row.design_id)

@@ -67,7 +67,7 @@ describe("explainFailure: raw codes → a sentence + a recourse", () => {
     "alignment_failed", "audition_in_flight", "cloud_busy", "conflict", "conflicting_job",
     "consent_invalid", "corrupt_artifact", "duplicate_job", "edit_conflict", "engine_cold",
     "full_render_confirmation_required", "gpu_busy", "gpu_busy_retry", "illegal_transition",
-    "internal", "invalid", "lock_timeout", "not_found", "not_ready", "nothing_to_quote",
+    "internal", "invalid", "lock_timeout", "not_cast", "not_found", "not_ready", "nothing_to_quote",
     "nothing_to_warm", "partial_delete", "payload_too_large", "payment_confirmation_required",
     "reclone_blocked", "render_active", "stage_prerequisite", "token_required",
     "unsupported_media_type", "upstream", "upstream_error", "voice_exists", "voice_referenced",

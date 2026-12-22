@@ -62,6 +62,27 @@ describe("JobNotices", () => {
     expect(within(region()).queryByText(/engine:/)).not.toBeInTheDocument();
   });
 
+  it("a voice design opens its own takes and never passes for a book", async () => {
+    const user = userEvent.setup();
+    const queryClient = makeQueryClient();
+    const { setJobs } = setup([]);
+    const { router } = renderWithProviders(<JobNotices />, { queryClient });
+    await waitFor(() => expect(queryClient.getQueryData(["jobs", "recent"])).toBeDefined());
+
+    const finishes = (state: "succeeded" | "failed") =>
+      act(async () => {
+        setJobs([done({ job_id: state, book_id: "design:0123456789ab", kind: "design", state, error: state === "failed" ? "x" : null })]);
+        await queryClient.refetchQueries({ queryKey: ["jobs", "recent"] });
+      });
+    for (const state of ["succeeded", "failed"] as const) {
+      await finishes(state);
+      await user.click(await within(region()).findByRole("button", { name: "Open Voices" }));
+      expect(router.state.location.pathname).toBe("/voices");
+      expect(router.state.location.search).toBe("?design=0123456789ab"); // no ?book=
+      await act(() => router.navigate("/"));
+    }
+  });
+
   // fake timers + fireEvent (userEvent deadlocks under vitest fake timers; see Voices.test)
   it("successes clear themselves after a few seconds; failures stay until dismissed", async () => {
     vi.useFakeTimers();

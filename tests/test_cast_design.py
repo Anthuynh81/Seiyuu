@@ -13,9 +13,13 @@ from fastapi.testclient import TestClient
 
 from seiyuu.api.main import create_app
 from seiyuu.cli import main
-from seiyuu.repository import JobState
+from seiyuu.repository import JobKind, JobState
 from seiyuu.services import ServiceError
-from seiyuu.services.assignment import load_existing_assignment, save_assignment
+from seiyuu.services.assignment import (
+    assignment_path,
+    load_existing_assignment,
+    save_assignment,
+)
 from seiyuu.services.cast_design import (
     FILLER_LINE,
     design_prompt,
@@ -34,7 +38,9 @@ from seiyuu.services.cast_plan import (
     run_describe_cast,
     save_plan,
 )
-from seiyuu.voices import VoiceAssignment, VoiceKind, VoiceLibrary, VoiceMeta
+from seiyuu.services.voice_design import design_dir, load_record, save_record
+from seiyuu.services.voices import voice_references
+from seiyuu.voices import AssignmentStage, VoiceAssignment, VoiceKind, VoiceLibrary, VoiceMeta
 from test_api_m6b1 import make_settings
 from test_cast_plan import BOOK, FakeLLM, _report, _write
 from test_voice_design import Checker, Designer, Gpu
@@ -701,3 +707,127 @@ def test_a_cancelled_redesign_resumes_the_half_made_design(described, monkeypatc
     )
     assert plan.narrator.design_id == half  # the same design, finished
     assert len(rest.designs) == 4  # 5 takes in all, 1 already made
+
+
+# -- casting one character (the New voice window) ----------------------------------------------
+
+CAST_ONE = f"/api/books/{BOOK}/assignment/cast"
+
+
+def _refused(resp):
+    return resp.status_code, resp.json()["error"]["code"]
+
+
+@pytest.fixture
+def cast_client(client):
+    """The designed cast, saved long ago as final, and a voice of the user's own."""
+    _wait(client, client.post(f"/api/books/{BOOK}/cast-plan/design").json()["job_id"])
+    client.cfg = client.app.state.settings
+    pick = _my_pick(client.cfg)
+    cast = load_existing_assignment(client.cfg.output_dir, BOOK)
+    save_assignment(
+        cast.model_copy(
+            update={
+                "stage": AssignmentStage.FINAL,
+                "created_at": "2026-01-02",
+                "thought_voice_id": pick,
+                # merged away since: not in the registry any more, and none of our business
+                "assignments": {**cast.assignments, "old_name": pick},
+            }
+        ),
+        client.cfg.output_dir,
+    )
+    return client
+
+
+@pytest.mark.parametrize("character", ["kim", NARRATOR_ROW])
+def test_api_cast_one_character_and_nobody_else(cast_client, character):
+    client, cfg = cast_client, cast_client.cfg
+    path = assignment_path(cfg.output_dir, BOOK)
+    before = path.read_text(encoding="utf-8")
+    was = load_existing_assignment(cfg.output_dir, BOOK)
+    old = was.narrator_voice_id if character == NARRATOR_ROW else was.assignments[character]
+    line = "narrator_voice_id" if character == NARRATOR_ROW else character
+
+    resp = client.post(CAST_ONE, json={"character_id": character, "voice_id": "my_pick"})
+    assert resp.status_code == 200, resp.text
+
+    # exactly that one line of the file changed
+    after = path.read_text(encoding="utf-8")
+    assert f'"{line}": "{old}"' in before
+    assert after == before.replace(f'"{line}": "{old}"', f'"{line}": "my_pick"')
+    assert resp.json() == client.get(f"/api/books/{BOOK}/assignment").json()
+    assert _kept(cfg) == {character}  # a hand pick: designing the cast again leaves it alone
+    again = _design(cfg)[1]
+    now = again.narrator_voice_id if character == NARRATOR_ROW else again.assignments[character]
+    assert now == "my_pick"
+
+
+def test_api_cast_one_refusals(cast_client):
+    client, cfg = cast_client, cast_client.cfg
+    path = assignment_path(cfg.output_dir, BOOK)
+    before = path.read_bytes()
+
+    def cast(book=BOOK, **body):
+        body = {"character_id": "kim", "voice_id": "my_pick", **body}
+        return client.post(f"/api/books/{book}/assignment/cast", json=body)
+
+    assert _refused(cast(book="nope")) == (404, "not_found")
+    (cfg.books_dir / "raw").mkdir()
+    (cfg.books_dir / "raw" / "normalized.json").write_text("{}", encoding="utf-8")
+    assert _refused(cast(book="raw")) == (404, "not_found")  # not attributed
+    assert _refused(cast(character_id="nobody")) == (422, "invalid")
+    assert _refused(cast(voice_id="nobody")) == (422, "invalid")
+    assert _refused(cast(voice_id="../voices/my_pick")) == (422, "invalid")
+    assert cast(voice_id="").status_code == 422
+    assert cast(extra=1).status_code == 422
+    client.app.state.store.create(BOOK, JobKind.RENDER)
+    assert _refused(cast()) == (409, "render_active")
+    assert path.read_bytes() == before
+
+
+def test_api_cast_one_needs_a_readable_saved_cast(client):
+    cfg = client.app.state.settings
+    body = {"character_id": "kim", "voice_id": _my_pick(cfg)}
+    assert _refused(client.post(CAST_ONE, json=body)) == (409, "not_cast")
+    path = assignment_path(cfg.output_dir, BOOK)
+    path.write_text("{nope", encoding="utf-8")
+    assert _refused(client.post(CAST_ONE, json=body)) == (500, "corrupt_artifact")
+    assert path.read_text(encoding="utf-8") == "{nope"
+
+
+def test_api_an_unsaved_clone_draft_is_never_cast(cast_client, tmp_path):
+    from seiyuu.services.clone_draft import create_draft
+
+    client, cfg = cast_client, cast_client.cfg
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"RIFF-clip")
+    draft_id, _meta = create_draft(
+        cfg.voices_dir, clip, name="x", engine="breeze", attested_by="Ann", transcript="Hi."
+    )
+    draft = f"_drafts/{draft_id}"
+    before = assignment_path(cfg.output_dir, BOOK).read_bytes()
+    one = client.post(CAST_ONE, json={"character_id": "kim", "voice_id": draft})
+    assert _refused(one) == (422, "invalid")
+    url = f"/api/books/{BOOK}/assignment"
+    cast = client.get(url).json()
+    body = {k: cast[k] for k in ("stage", "narrator_voice_id", "assignments", "thought_voice_id")}
+    assert _refused(client.put(url, json={**body, "narrator_voice_id": draft})) == (422, "invalid")
+    for picks in ({"narrator_voice_id": draft}, {"overrides": {"kim": draft}}):
+        for route in ("draft", "suggest"):
+            assert _refused(client.post(f"{url}/{route}", json=picks)) == (422, "invalid")
+    assert assignment_path(cfg.output_dir, BOOK).read_bytes() == before
+    assert voice_references(draft, cfg.output_dir) == []
+    assert voice_references("my_pick", cfg.output_dir) != []  # the scan does read this cast
+
+
+def test_api_cast_made_designs_are_never_listed(cast_client):
+    client = cast_client
+    plan = client.get(f"/api/books/{BOOK}/cast-plan").json()
+    made = plan["narrator"]["design_id"]
+    directory = design_dir(client.cfg.data_dir, made)
+    record = load_record(directory)
+    assert record.origin == "cast"
+    save_record(directory, record.model_copy(update={"kept": {}}))  # as a cancelled run leaves it
+    assert client.get("/api/designs").json() == {"designs": []}
+    assert _refused(client.delete(f"/api/designs/{made}")) == (409, "conflict")

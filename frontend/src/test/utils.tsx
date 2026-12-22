@@ -109,7 +109,8 @@ export interface MockApi {
 
 /** Install a route-table fetch mock (via vi.stubGlobal, so vi.unstubAllGlobals or the next
     mockApi() replaces it cleanly). GET /api/jobs (any query) is pre-registered to `{jobs: []}`
-    because nearly every screen mounts the live-jobs poll; override it when a test needs jobs. */
+    because nearly every screen mounts the live-jobs poll; override it when a test needs jobs.
+    GET /api/designs likewise answers "nothing unfinished". */
 export function mockApi(): MockApi {
   const routes: RouteEntry[] = [];
   const calls: RecordedCall[] = [];
@@ -149,6 +150,7 @@ export function mockApi(): MockApi {
   };
 
   server.get("/api/jobs", { jobs: [] });
+  server.get("/api/designs", { designs: [] });
 
   const fetchMock = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;

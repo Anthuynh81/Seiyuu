@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import type { CharactersOverview, CloudSlotsOut, EngineVoicesOut, VoiceOut } from "../api/types";
-import { makeBook, makeJob, makeSystemProbe } from "../test/fixtures";
+import { makeBook, makeDesign, makeJob } from "../test/fixtures";
 import { errorResponse, jsonResponse, mockApi, renderWithProviders } from "../test/utils";
 import { Voices } from "./Voices";
 
@@ -110,7 +110,7 @@ describe("Voices", () => {
       .post("/api/voices", makeVoice({ voice_id: "new", name: "Bright Narrator" }));
     renderWithProviders(<Voices />);
 
-    await user.click(await screen.findByRole("button", { name: "add voice" }));
+    await user.click(await screen.findByRole("button", { name: "Kokoro quick draft" }));
     const dialog = await screen.findByRole("dialog", { name: "Add voice" });
     const submit = within(dialog).getByRole("button", { name: "add voice" });
     expect(submit).toBeDisabled(); // a voice needs a name before it can exist
@@ -135,7 +135,7 @@ describe("Voices", () => {
       .post("/api/voices", makeVoice({ voice_id: "blend1", kind: "blend" }));
     renderWithProviders(<Voices />);
 
-    await user.click(await screen.findByRole("button", { name: "add voice" }));
+    await user.click(await screen.findByRole("button", { name: "Kokoro quick draft" }));
     const dialog = await screen.findByRole("dialog", { name: "Add voice" });
     await user.click(within(dialog).getByRole("button", { name: "blend" }));
     await user.click(within(dialog).getByRole("button", { name: "manual mix" }));
@@ -163,6 +163,71 @@ describe("Voices", () => {
         { preset_id: "af_nicole", weight: 40 },
       ],
     });
+  });
+
+  it("one button opens the New voice window; the old three are gone", async () => {
+    const user = userEvent.setup();
+    mountServer();
+    renderWithProviders(<Voices />);
+    await user.click(await screen.findByRole("button", { name: "new voice" }));
+    const dialog = await screen.findByRole("dialog", { name: "New voice" });
+    expect(within(dialog).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Describe", "Clone"]);
+    await user.click(within(dialog).getByRole("button", { name: "cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    for (const name of ["add voice", "new clone", "describe a voice"]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+  });
+
+  it("says which described voices still need a take picked, and opens them", async () => {
+    const user = userEvent.setup();
+    const janitor = makeDesign();
+    const elena = makeDesign({ design_id: "222222222222", name: "Elena" });
+    mountServer().get("/api/designs", { designs: [janitor, elena] }).get("/api/designs/222222222222", elena);
+    const { router } = renderWithProviders(<Voices />, { route: "/voices" });
+    expect(await screen.findByText("2 voices are waiting for you to pick a take")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "open Old janitor" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "open Elena" }));
+    const dialog = await screen.findByRole("dialog", { name: "New voice" });
+    expect(await within(dialog).findByRole("listitem", { name: "take 1" })).toBeInTheDocument();
+    expect(router.state.location.search).toBe("?design=222222222222");
+  });
+
+  it("more than three open as a list; one still being made isn't called waiting", async () => {
+    const user = userEvent.setup();
+    const designs = [1, 2, 3, 4].map((n) =>
+      makeDesign({ design_id: `${n}`.repeat(12), name: `Voice ${n}`, live_job_id: n === 4 ? "job-d" : null }),
+    );
+    mountServer().get("/api/designs", { designs });
+    renderWithProviders(<Voices />);
+    expect(
+      await screen.findByText("3 voices are waiting for you to pick a take · 1 voice is being made"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "open Voice 1" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "open the list" }));
+    const dialog = await screen.findByRole("dialog", { name: "New voice" });
+    expect(within(dialog).getAllByRole("listitem")).toHaveLength(4);
+  });
+
+  it("?design= opens its takes under its character's name; closing removes it without a history entry", async () => {
+    const user = userEvent.setup();
+    const forAlice = makeDesign({ for_character: { book_id: "b1", character_id: "alice", name: "Alice" } });
+    mountServer().get("/api/designs/0123456789ab", forAlice);
+    const { router } = renderWithProviders(<Voices />, { route: "/voices?design=0123456789ab&x=1" });
+    const dialog = await screen.findByRole("dialog", { name: "New voice for Alice" });
+    expect(within(dialog).getAllByRole("listitem")).toHaveLength(3);
+    await user.click(within(dialog).getByRole("button", { name: "close" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(router.state.location.search).toBe("?x=1");
+    expect(router.state.historyAction).toBe("REPLACE");
+  });
+
+  it("a ?design= that no longer exists is said plainly", async () => {
+    const server = mountServer();
+    server.error("GET", "/api/designs/ffffffffffff", 404, "not_found", "no voice design 'ffffffffffff'");
+    renderWithProviders(<Voices />, { route: "/voices?design=ffffffffffff" });
+    const dialog = await screen.findByRole("dialog", { name: "New voice" });
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("These takes can't be found.");
   });
 
   it("rename PATCHes name only and shows the new name without touching the recipe", async () => {
@@ -228,116 +293,6 @@ describe("Voices", () => {
     });
   });
 
-  it("clone uploads multipart with consent fields and escalates reclone_blocked into replace", async () => {
-    const user = userEvent.setup();
-    const server = mountServer();
-    server.on("POST", "/api/voices/clone", (_url, init) => {
-      const form = init?.body as FormData;
-      return form.get("replace") === "true"
-        ? jsonResponse(makeVoice({ voice_id: "vc", kind: "cloned", engine: "indextts2" }))
-        : errorResponse(409, "reclone_blocked", "this reference clip is already cloned");
-    });
-    renderWithProviders(<Voices />);
-
-    await user.click(await screen.findByRole("button", { name: "new clone" }));
-    const dialog = await screen.findByRole("dialog", { name: "New cloned voice" });
-    const submit = within(dialog).getByRole("button", { name: "clone voice" });
-    expect(submit).toBeDisabled();
-
-    const fileInput = dialog.querySelector<HTMLInputElement>('input[type="file"]');
-    expect(fileInput).not.toBeNull();
-    await user.upload(fileInput!, new File(["wav bytes"], "darcy-ref.wav", { type: "audio/wav" }));
-    await user.type(within(dialog).getByPlaceholderText("Mr. Darcy"), "Mr. Darcy");
-    expect(submit).toBeDisabled(); // no consent attestation yet — the gate holds
-
-    await user.click(within(dialog).getByRole("checkbox", { name: /permission to clone/ }));
-    await user.type(within(dialog).getByPlaceholderText("your name"), "Cyber");
-    expect(submit).toBeEnabled();
-
-    // the engine picker defaults to Qwen and offers every clone target; pick another local one
-    await user.click(within(dialog).getByRole("button", { name: /qwen3tts — local, free, closest/ }));
-    expect(await screen.findByRole("option", { name: /^chatterbox/ })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: /^elevenlabs/ })).toBeInTheDocument();
-    await user.click(screen.getByRole("option", { name: /^indextts2/ }));
-
-    await user.click(submit);
-    expect(await within(dialog).findByText("already cloned")).toBeInTheDocument();
-    expect(within(dialog).getByText(/A voice with this name already exists/)).toBeInTheDocument();
-    const form = server.formBodyOf("POST", "/api/voices/clone");
-    expect((form.get("file") as File).name).toBe("darcy-ref.wav");
-    expect(form.get("name")).toBe("Mr. Darcy");
-    expect(form.get("engine")).toBe("indextts2");
-    expect(form.get("consent")).toBe("true");
-    expect(form.get("attested_by")).toBe("Cyber");
-    expect(form.get("replace")).toBeNull();
-
-    await user.click(within(dialog).getByRole("button", { name: /replace it/ }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(server.formBodyOf("POST", "/api/voices/clone").get("replace")).toBe("true");
-  });
-
-  it("a Qwen clone sends the typed transcript and says how it clones before closing", async () => {
-    const user = userEvent.setup();
-    const server = mountServer();
-    server.on("POST", "/api/voices/clone", () =>
-      jsonResponse({
-        ...makeVoice({ voice_id: "elena", kind: "cloned", engine: "qwen3tts" }),
-        clone_note: "cloned from the clip and your transcript",
-      }),
-    );
-    renderWithProviders(<Voices />);
-
-    await user.click(await screen.findByRole("button", { name: "new clone" }));
-    const dialog = await screen.findByRole("dialog", { name: "New cloned voice" });
-    await user.upload(
-      dialog.querySelector<HTMLInputElement>('input[type="file"]')!,
-      new File(["wav"], "elena.wav", { type: "audio/wav" }),
-    );
-    await user.type(within(dialog).getByPlaceholderText("Mr. Darcy"), "Elena");
-    await user.type(within(dialog).getByLabelText("what the clip says (optional)"), "Call me Elena.");
-    await user.click(within(dialog).getByRole("checkbox", { name: /permission to clone/ }));
-    await user.type(within(dialog).getByPlaceholderText("your name"), "Cyber");
-    await user.click(within(dialog).getByRole("button", { name: "clone voice" }));
-
-    expect(await within(dialog).findByRole("status")).toHaveTextContent(
-      "Voice Elena is ready: cloned from the clip and your transcript.",
-    );
-    const form = server.formBodyOf("POST", "/api/voices/clone");
-    expect(form.get("engine")).toBe("qwen3tts");
-    expect(form.get("transcript")).toBe("Call me Elena.");
-
-    await user.click(within(dialog).getByRole("button", { name: "done" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-  });
-
-  it("the transcript box is only for Qwen and never sent for another engine", async () => {
-    const user = userEvent.setup();
-    const server = mountServer();
-    server.on("POST", "/api/voices/clone", () =>
-      jsonResponse({ ...makeVoice({ voice_id: "vc", kind: "cloned", engine: "chatterbox" }), clone_note: null }),
-    );
-    renderWithProviders(<Voices />);
-
-    await user.click(await screen.findByRole("button", { name: "new clone" }));
-    const dialog = await screen.findByRole("dialog", { name: "New cloned voice" });
-    await user.upload(
-      dialog.querySelector<HTMLInputElement>('input[type="file"]')!,
-      new File(["wav"], "ref.wav", { type: "audio/wav" }),
-    );
-    await user.type(within(dialog).getByPlaceholderText("Mr. Darcy"), "Darcy");
-    await user.type(within(dialog).getByLabelText("what the clip says (optional)"), "words");
-    await user.click(within(dialog).getByRole("button", { name: /qwen3tts — local/ }));
-    await user.click(await screen.findByRole("option", { name: /^chatterbox/ }));
-    expect(within(dialog).queryByLabelText("what the clip says (optional)")).not.toBeInTheDocument();
-    await user.click(within(dialog).getByRole("checkbox", { name: /permission to clone/ }));
-    await user.type(within(dialog).getByPlaceholderText("your name"), "Cyber");
-    await user.click(within(dialog).getByRole("button", { name: "clone voice" }));
-
-    // no note: the dialog closes straight away, as before
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(server.formBodyOf("POST", "/api/voices/clone").get("transcript")).toBeNull();
-  });
-
   it("a cloned voice can move to Breeze from its card, and says which books to record again", async () => {
     const user = userEvent.setup();
     const cloned = makeVoice({
@@ -387,80 +342,6 @@ describe("Voices", () => {
     await user.click(await screen.findByRole("button", { name: "use Breeze" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("couldn't switch engine");
     expect(screen.getByRole("button", { name: "use Breeze" })).toBeEnabled(); // still on Qwen
-  });
-
-  it("where the server has Breeze set up, a new clone defaults to it and sends the transcript", async () => {
-    const user = userEvent.setup();
-    const server = mountServer().get("/api/system", makeSystemProbe({ default_clone_engine: "breeze" }));
-    server.on("POST", "/api/voices/clone", () =>
-      jsonResponse({
-        ...makeVoice({ voice_id: "elena", kind: "cloned", engine: "breeze" }),
-        clone_note: "cloned from the clip and its transcript",
-      }),
-    );
-    renderWithProviders(<Voices />);
-
-    await user.click(await screen.findByRole("button", { name: "new clone" }));
-    const dialog = await screen.findByRole("dialog", { name: "New cloned voice" });
-    // Breeze is the picked engine and the one marked recommended; Qwen is still offered
-    const picker = await within(dialog).findByRole("button", { name: /breeze — local, free.*\(recommended\)/ });
-    expect(within(dialog).getByText(/Breeze needs a clip of 5–30 s of clear speech/)).toBeInTheDocument();
-    await user.click(picker);
-    expect(await screen.findByRole("option", { name: /^qwen3tts — local, free, closest cloning$/ })).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-
-    await user.upload(
-      dialog.querySelector<HTMLInputElement>('input[type="file"]')!,
-      new File(["wav"], "elena.wav", { type: "audio/wav" }),
-    );
-    await user.type(within(dialog).getByPlaceholderText("Mr. Darcy"), "Elena");
-    await user.type(within(dialog).getByLabelText("what the clip says (optional)"), "Call me Elena.");
-    await user.click(within(dialog).getByRole("checkbox", { name: /permission to clone/ }));
-    await user.type(within(dialog).getByPlaceholderText("your name"), "Cyber");
-    await user.click(within(dialog).getByRole("button", { name: "clone voice" }));
-
-    expect(await within(dialog).findByRole("status")).toHaveTextContent("Voice Elena is ready");
-    const form = server.formBodyOf("POST", "/api/voices/clone");
-    expect(form.get("engine")).toBe("breeze");
-    expect(form.get("transcript")).toBe("Call me Elena.");
-  });
-
-  it("reclone_blocked names the recorded books that would need re-recording, by title, before replace", async () => {
-    const user = userEvent.setup();
-    const server = mountServer().get("/api/books", {
-      books: [makeBook({ book_id: "b1", title: "Pride and Prejudice" }), makeBook({ book_id: "b2", title: "Emma" })],
-    });
-    server.error(
-      "POST",
-      "/api/voices/clone",
-      409,
-      "reclone_blocked",
-      "voice 'mr_darcy' already exists; re-clone replaces … (2 rendered book(s) flip to un-rendered: b1, b2)",
-      { stale_books: ["b1", "b2"] },
-    );
-    renderWithProviders(<Voices />);
-
-    await user.click(await screen.findByRole("button", { name: "new clone" }));
-    const dialog = await screen.findByRole("dialog", { name: "New cloned voice" });
-    await user.upload(
-      dialog.querySelector<HTMLInputElement>('input[type="file"]')!,
-      new File(["wav"], "ref.wav", { type: "audio/wav" }),
-    );
-    await user.type(within(dialog).getByPlaceholderText("Mr. Darcy"), "Mr. Darcy");
-    await user.click(within(dialog).getByRole("checkbox", { name: /permission to clone/ }));
-    await user.type(within(dialog).getByPlaceholderText("your name"), "Cyber");
-    await user.click(within(dialog).getByRole("button", { name: "clone voice" }));
-
-    const list = await within(dialog).findByRole("list", { name: "books that need re-recording" });
-    expect(within(list).getByText("Pride and Prejudice")).toBeVisible();
-    expect(within(list).getByText("Emma")).toBeVisible();
-    expect(within(dialog).getByText(/These 2 recorded books go back to not recorded/)).toBeVisible();
-    expect(within(dialog).getByText(/paid lines are billed again/)).toBeVisible();
-    // the raw developer message is not the text
-    expect(within(dialog).queryByText(/flip to un-rendered/)).not.toBeInTheDocument();
-    // nothing replaced until the user says so
-    expect(server.calls.filter((c) => c.method === "POST" && c.url === "/api/voices/clone")).toHaveLength(1);
-    expect(within(dialog).getByRole("button", { name: "replace it" })).toBeInTheDocument();
   });
 
   it("a delete refused by another book's audiobook build names it and offers to stop it", async () => {
@@ -958,7 +839,7 @@ describe("Voices", () => {
     );
     renderWithProviders(<Voices />);
 
-    await user.click(await screen.findByRole("button", { name: "add voice" }));
+    await user.click(await screen.findByRole("button", { name: "Kokoro quick draft" }));
     const dialog = await screen.findByRole("dialog", { name: "Add voice" });
     await user.click(within(dialog).getByRole("button", { name: "▶ demo" }));
 
